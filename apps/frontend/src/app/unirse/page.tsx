@@ -221,7 +221,7 @@ function JoinLoading() {
       asideVariant="lower"
       actions={<OnboardingSessionActions />}
     >
-      <div role="status" aria-live="polite" className="animate-pulse">
+      <div role="status" aria-live="polite" className="animate-pulse motion-reduce:animate-none">
         <h1 id="join-loading-title" className="sr-only">Preparando la invitación</h1>
         <div className="h-8 w-56 rounded bg-[var(--lb-color-surface-strong)]" />
         <div className="mt-3 h-4 w-full rounded bg-[var(--lb-color-surface-raised)]" />

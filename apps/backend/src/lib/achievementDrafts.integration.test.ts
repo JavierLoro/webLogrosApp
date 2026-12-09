@@ -28,7 +28,8 @@ import { mediaAssetVariantSchema } from "./mediaPublication"
 // 📚 HTTP real + PostgreSQL + Sharp hijo + S3 prueban el contrato completo; gates y fallos inyectados hacen reproducibles las carreras.
 test("borradores → imagen → propuesta/publicación → revisión", { skip: process.env.MEDIA_DRAFT_TEST !== "1", timeout: 240_000 }, async t => {
   const url = new URL(DATABASE_URL)
-  assert.equal(url.hostname, "127.0.0.1"); assert.equal(url.port, "55437"); assert.equal(url.pathname, "/weblogros_ui")
+  assert.equal(url.hostname, "127.0.0.1")
+  assert.ok((url.port === "55437" && url.pathname === "/weblogros_ui") || (url.port === "5432" && /^\/communityqa_[a-f0-9]+$/.test(url.pathname)), "base aislada obligatoria")
   const config = objectStoreConfigFromEnv()
   assert.equal(new URL(config.endpoint).hostname, "127.0.0.1"); assert.equal(new URL(config.endpoint).port, "8333"); assert.equal(config.bucket, "lockerboard-media-dev")
   const db = prisma
@@ -36,7 +37,7 @@ test("borradores → imagen → propuesta/publicación → revisión", { skip: p
   const before = await counts()
   assert.equal(await db.mediaJob.count({ where: { activeResourceKey: { not: null } } }), 0)
   const run = randomUUID()
-  const users = await Promise.all(["admin", "player", "other"].map(name => db.user.create({ data: { email: `draft-${name}-${run}@example.invalid`, password: "test-no-login" } })))
+  const users = await Promise.all(["admin", "player", "other"].map(name => db.user.create({ data: { email: `draft-${name}-${run}@example.invalid`, password: "test-no-login", ageDeclaredAt: new Date(), agePolicyVersion: "16-v1" } })))
   const [admin, player, other] = users
   const teams = await Promise.all(["a", "b"].map(name => db.team.create({ data: { slug: `draft-${name}-${run}`, nombre: `Draft fixture ${name}` } })))
   const [team, teamB] = teams
@@ -235,7 +236,7 @@ test("borradores → imagen → propuesta/publicación → revisión", { skip: p
       const d = await imageDraft(); const submitted = await send(d); rejectedId = submitted.data.id
       const beforePut = putCount
       const result = await call(api(`/admin/propuestas/${rejectedId}/rechazar`), "POST", { reason: "No cumple el criterio" }, admin.id)
-      assert.equal(result.status, 200); assert.equal(result.data.imageAssetId, d.imageAssetId); assert.equal(putCount, beforePut)
+      assert.equal(result.status, 200); assert.equal("imageAssetId" in result.data, false); assert.equal((await db.propuestaLogro.findUniqueOrThrow({ where: { id: rejectedId } })).imageAssetId, d.imageAssetId); assert.equal(putCount, beforePut)
       assert.equal((await readImage(api(`/propuestas/${rejectedId}/imagen`))).status, 200)
       assert.equal(await uploadDenied(api(`/propuestas/${rejectedId}/imagen`)), 409)
       assert.equal((await call(api(`/admin/propuestas/${rejectedId}/aceptar`), "POST", { puntos: 1 }, admin.id)).status, 409)
@@ -245,8 +246,26 @@ test("borradores → imagen → propuesta/publicación → revisión", { skip: p
       assert.equal((await send(d, admin.id)).status, 409)
       const result = await Promise.all([send(d, admin.id, team, "DIRECT"), send(d, admin.id, team, "DIRECT")])
       assert.deepEqual(result.map(r => r.status), [201, 201]); assert.equal(result[0].data.id, result[1].data.id)
-      assert.equal(result[0].data.imageAssetId, d.imageAssetId); assert.equal((await row(d.id)).status, "PUBLISHED")
+      assert.equal("imageAssetId" in result[0].data, false); assert.equal((await db.logro.findUniqueOrThrow({ where: { id: result[0].data.id } })).imageAssetId, d.imageAssetId); assert.equal((await row(d.id)).status, "PUBLISHED")
       assert.equal((await readImage(api(`/logros/${result[0].data.id}/imagen`))).status, 200)
+    })
+    await t.test("creación y aceptación conservan los cuatro niveles y la autoría real", async () => {
+      const levels = [
+        { level: "BRONZE", targetValue: 1, totalPoints: 10 }, { level: "SILVER", targetValue: 2, totalPoints: 20 },
+        { level: "GOLD", targetValue: 3, totalPoints: 30 }, { level: "PLATINUM", targetValue: 4, totalPoints: 40 },
+      ]
+      const d = await imageDraft(admin.id, team, "DIRECT", { ...direct, kind: "LEVELLED", targetValue: null, levels })
+      const created = await send(d, admin.id, team, "DIRECT")
+      assert.equal(created.status, 201)
+      const directLogro = await db.logro.findUniqueOrThrow({ where: { id: created.data.id }, include: { levels: true } })
+      assert.equal(directLogro.authorUserId, admin.id); assert.equal(directLogro.levels.length, 4)
+      const proposalDraft = await imageDraft()
+      const submitted = await send(proposalDraft)
+      assert.equal(submitted.status, 201)
+      const accepted = await call(api(`/admin/propuestas/${submitted.data.id}/aceptar`), "POST", { puntos: 10, kind: "LEVELLED", targetValue: null, levels }, admin.id)
+      assert.equal(accepted.status, 200)
+      const approved = await db.propuestaLogro.findUniqueOrThrow({ where: { id: submitted.data.id }, include: { logro: { include: { levels: true } } } })
+      assert.equal(approved.logro!.authorUserId, player.id); assert.equal(approved.logro!.levels.length, 4)
     })
     await t.test("sexta pendiente conserva borrador/imagen; otros jugadores y equipos tienen contador independiente", async () => {
       await db.propuestaLogro.createMany({ data: Array.from({ length: 5 }, () => ({ userId: player.id, teamId: team.id, ...fields })) })
@@ -372,6 +391,7 @@ test("borradores → imagen → propuesta/publicación → revisión", { skip: p
     for (const key of allKeys) { await verifier.delete(key); assert.equal(await verifier.head(key), null) }
     await db.achievementDraft.deleteMany({ where: { userId: { in: userIds } } })
     await db.propuestaLogro.deleteMany({ where: { teamId: { in: teamIds } } })
+    await db.achievementLevel.deleteMany({ where: { logro: { teamId: { in: teamIds } } } })
     await db.logro.deleteMany({ where: { teamId: { in: teamIds } } })
     await db.mediaAssetCleanup.deleteMany({ where: { asset: { teamId: { in: teamIds } } } })
     await db.mediaAsset.deleteMany({ where: { teamId: { in: teamIds } } })

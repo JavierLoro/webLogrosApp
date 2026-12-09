@@ -25,7 +25,7 @@ export type MediaJobCancellationResult = {
 const cancellationInputSchema = z.object({
   id: z.string().uuid(),
   ownerId: z.number().int().positive(),
-  teamId: z.number().int().positive(),
+  teamId: z.number().int().positive().nullable(),
 }).strict()
 
 const terminalStates = new Set(["SUCCEEDED", "FAILED", "INTERRUPTED"])
@@ -33,7 +33,7 @@ const terminalStates = new Set(["SUCCEEDED", "FAILED", "INTERRUPTED"])
 // 📚 La solicitud es durable y compite con la publicación bajo el mismo protocolo de locks;
 // 📚 los estados activos conservan la reserva hasta que su escritor confirme cierre.
 export async function requestMediaJobCancellation(
-  input: { id: string; ownerId: number; teamId: number },
+  input: { id: string; ownerId: number; teamId: number | null },
   db: PrismaClient = prisma,
 ): Promise<MediaJobCancellationResult> {
   const parsed = cancellationInputSchema.safeParse(input)
@@ -42,21 +42,27 @@ export async function requestMediaJobCancellation(
   try {
     return await db.$transaction(async (tx) => {
       // 📚 Bloquear primero la membresía conserva el mismo orden que publicación y serializa revocaciones del rol.
-      const memberships = await tx.$queryRaw<Array<{ id: number; role: string }>>`
+      const memberships = parsed.data.teamId === null ? [] : await tx.$queryRaw<Array<{ id: number; role: string }>>`
         SELECT "id", "role" FROM "TeamMembership"
-        WHERE "userId" = ${parsed.data.ownerId} AND "teamId" = ${parsed.data.teamId}
+        WHERE "userId" = ${parsed.data.ownerId} AND "teamId" = ${parsed.data.teamId} AND "archivedAt" IS NULL
         FOR UPDATE
       `
-      if (memberships.length !== 1) {
+      if (parsed.data.teamId !== null && memberships.length !== 1) {
         throw new AppError(403, "No perteneces a este equipo")
+      }
+      if (parsed.data.teamId === null) {
+        const users = await tx.$queryRaw<Array<{ id: number }>>`SELECT "id" FROM "User" WHERE "id" = ${parsed.data.ownerId} FOR UPDATE`
+        if (!users[0]) throw new AppError(401, "Sesión no válida")
       }
 
       const snapshot = await tx.mediaJob.findFirst({ where: { id: parsed.data.id, ownerId: parsed.data.ownerId, teamId: parsed.data.teamId }, select: { resourceKey: true } })
       // 📚 Conservamos el 403 histórico para un PLAYER sin trabajo propio; no consultamos ni revelamos el destino ajeno.
-      if (!snapshot && memberships[0].role !== "TEAM_ADMIN") throw new AppError(403, "No puedes cancelar este trabajo")
+      if (!snapshot && parsed.data.teamId !== null && memberships[0].role !== "TEAM_ADMIN") throw new AppError(403, "No puedes cancelar este trabajo")
       const destination = snapshot ? parseImageTarget(snapshot.resourceKey) : null
       if (!destination || destination.teamId !== parsed.data.teamId) throw new AppError(404, "No se encontró el trabajo")
-      if (destination.kind === "achievement" && memberships[0].role !== "TEAM_ADMIN") throw new AppError(403, "Solo un administrador puede cancelar este trabajo")
+      if (destination.kind === "userAvatar" && destination.id !== parsed.data.ownerId) throw new AppError(404, "No se encontró el trabajo")
+      if (destination.kind === "memberAvatar" && destination.id !== memberships[0]?.id) throw new AppError(404, "No se encontró el trabajo")
+      if ((destination.kind === "achievement" || destination.kind === "logo") && memberships[0].role !== "TEAM_ADMIN") throw new AppError(403, "Solo un administrador puede cancelar este trabajo")
       // 📚 Cancelar un trabajo propio no requiere conservar el rol de creación directa; sí la membresía vigente.
       await lockMediaJobCoordination(tx)
 
@@ -65,7 +71,7 @@ export async function requestMediaJobCancellation(
         SELECT "id" FROM "MediaJob"
         WHERE "id" = ${parsed.data.id}::uuid
           AND "ownerId" = ${parsed.data.ownerId}
-          AND "teamId" = ${parsed.data.teamId}
+          AND "teamId" IS NOT DISTINCT FROM ${parsed.data.teamId}::integer
         FOR UPDATE
       `
       if (!locked[0]) throw new AppError(404, "No se encontró el trabajo")
@@ -76,7 +82,7 @@ export async function requestMediaJobCancellation(
       })
       if (!job) throw new AppError(404, "No se encontró el trabajo")
 
-      // 📚 Solo los tres destinos reconocidos participan: una clave futura necesita su propia autorización contextual.
+      // 📚 Solo destinos reconocidos participan: una clave futura necesita su propia autorización contextual.
       const { resourceKey, ...safeJob } = job
       const target = parseImageTarget(resourceKey)
       if (!target || target.teamId !== parsed.data.teamId) throw new AppError(404, "No se encontró el trabajo")

@@ -5,7 +5,7 @@ import { Prisma, PrismaClient } from "@prisma/client"
 import { lstat, realpath } from "node:fs/promises"
 import { z } from "zod"
 import { AppError } from "../errors/AppError"
-import { parseImageTarget, imageObjectKey, imageReferenceCount, type ImageTarget } from "./mediaTargets"
+import { parseImageTarget, imageObjectKey, imageReferenceCount, imageTargetMatches, type ImageTarget } from "./mediaTargets"
 import { cleanupMediaAssetCleanup } from "./mediaAssetCleanup"
 import { lockMediaJobCoordination } from "./mediaJobCoordination"
 import { mediaAssetVariantSchema, type MediaPublicationStore } from "./mediaPublication"
@@ -227,16 +227,15 @@ async function interruptIfStillOrphaned(
       let cleanupId: string | null = null
       const asset = await tx.mediaAsset.findUnique({
         where: { jobId: job.id },
-        select: { id: true, teamId: true, state: true, variants: true, cleanup: { select: { id: true, status: true } } },
+        select: { id: true, teamId: true, globalOwnerId: true, state: true, variants: true, cleanup: { select: { id: true, status: true } } },
       })
       if (asset) {
         // 📚 READY y cualquier referencia inconsistente se conservan; la recuperación nunca inventa SUCCEEDED ni borra un asset posiblemente servido.
         if (job.status !== "PUBLISHING" || asset.state !== "STAGING" || asset.cleanup) return "SKIPPED"
-        if (job.teamId === null || asset.teamId !== job.teamId
-          || await imageReferenceCount(tx, asset.id) > 0) return "SKIPPED"
+        if (await imageReferenceCount(tx, asset.id) > 0) return "SKIPPED"
         const target = parseImageTarget(job.resourceKey)
         const variants = z.array(mediaAssetVariantSchema).min(1).max(3).safeParse(asset.variants)
-        if (!target || target.teamId !== job.teamId || !variants.success
+        if (!target || !imageTargetMatches(target, job, asset) || !variants.success
           || !variantsMatchOwnKeys(variants.data, target, job.id)) return "SKIPPED"
 
         const retired = await tx.mediaAsset.updateMany({ where: { id: asset.id, jobId: job.id, state: "STAGING" }, data: { state: "RETIRED" } })

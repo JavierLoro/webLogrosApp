@@ -39,12 +39,12 @@ export default function TeamsPage() {
     <main className="min-h-dvh bg-[var(--lb-color-bg-deep)] [font-family:var(--lb-font-body)] text-[var(--lb-color-text-primary)]">
       <OnboardingHeader />
       <div className="mx-auto w-full max-w-[78rem] px-4 py-8 sm:px-6 sm:py-10">
-        <header className="flex flex-col justify-between gap-5 border-b border-[var(--lb-color-border)] pb-6 sm:flex-row sm:items-end">
+        <header className="flex flex-col justify-between gap-5 border-[var(--lb-color-border)] sm:flex-row sm:items-end sm:border-b sm:pb-6">
           <div className="min-w-0">
             <h1 className="[font-family:var(--lb-font-display)] text-[clamp(2rem,3.2vw,2.5rem)] font-bold leading-[1.05] tracking-[-0.035em]">Mis equipos</h1>
-            <p className="mt-2 max-w-xl text-sm leading-6 text-[var(--lb-color-text-secondary)]">Selecciona uno de tus equipos para continuar.</p>
+            <p className="mt-2 hidden max-w-xl text-sm leading-6 text-[var(--lb-color-text-secondary)] sm:block">Selecciona uno de tus equipos para continuar.</p>
           </div>
-          <Link href="/unirse" className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-[var(--lb-radius-control)] bg-[var(--lb-color-accent)] px-4 py-2 text-sm font-bold text-white hover:bg-[var(--lb-color-accent-hover)] focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[var(--lb-color-focus)]">
+          <Link href="/unirse" className="hidden min-h-11 shrink-0 items-center justify-center gap-2 rounded-[var(--lb-radius-control)] bg-[var(--lb-color-accent)] px-4 py-2 text-sm font-bold text-white hover:bg-[var(--lb-color-accent-hover)] focus-visible:outline-2 focus-visible:outline-offset-3 focus-visible:outline-[var(--lb-color-focus)] sm:inline-flex">
             <span aria-hidden="true">+</span> Unirse a un equipo
           </Link>
         </header>
@@ -65,11 +65,11 @@ function TeamsLoading() {
   return (
     <div role="status" aria-live="polite" className="mt-7 grid grid-cols-[minmax(0,1fr)] gap-3 sm:grid-cols-2 lg:grid-cols-4">
       {Array.from({ length: 3 }, (_, index) => (
-        <div key={index} aria-hidden="true" className="min-h-72 animate-pulse rounded-[var(--lb-radius-panel)] border border-[var(--lb-color-border)] bg-[var(--lb-color-surface-base)] p-5 sm:min-h-[22rem] lg:min-h-[26rem]">
-          <div className="h-32 w-full rounded-[var(--lb-radius-control)] bg-[var(--lb-color-surface-strong)]" />
-          <div className="mt-4 h-3 w-24 rounded bg-[var(--lb-color-surface-strong)]" />
-          <div className="mt-3 h-7 w-3/4 rounded bg-[var(--lb-color-surface-strong)]" />
-          <div className="mt-6 h-14 rounded bg-[var(--lb-color-surface-raised)]" />
+        <div key={index} aria-hidden="true" className="grid min-h-[100px] grid-cols-[44px_minmax(0,1fr)] content-center gap-x-4 animate-pulse motion-reduce:animate-none rounded-[var(--lb-radius-panel)] border border-[var(--lb-color-border)] bg-[var(--lb-color-surface-base)] p-4 sm:block sm:min-h-[22rem] sm:p-5 lg:min-h-[26rem]">
+          <div className="row-span-2 h-11 w-11 rounded-[var(--lb-radius-control)] bg-[var(--lb-color-surface-strong)] sm:h-32 sm:w-full" />
+          <div className="col-start-2 h-3 w-24 rounded bg-[var(--lb-color-surface-strong)] sm:mt-4" />
+          <div className="col-start-2 mt-3 h-3 w-3/4 rounded bg-[var(--lb-color-surface-strong)] sm:h-7" />
+          <div className="mt-6 hidden h-14 rounded bg-[var(--lb-color-surface-raised)] sm:block" />
         </div>
       ))}
       <span className="sr-only">Cargando tus equipos…</span>

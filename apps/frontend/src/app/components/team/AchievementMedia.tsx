@@ -1,3 +1,6 @@
+"use client"
+
+import { useState } from "react"
 import MaterialIcon from "@/app/components/ui/icons/MaterialIcon"
 
 type AchievementMediaVariant = "landscape" | "square" | "history" | "detail"
@@ -6,6 +9,7 @@ type AchievementMediaProps = {
   name?: string
   variant?: AchievementMediaVariant
   className?: string
+  src?: string
 }
 
 const aspectStyles: Record<AchievementMediaVariant, string> = {
@@ -22,18 +26,24 @@ function achievementMark(name?: string) {
   return `${words[0][0]}${words[1][0]}`.toLocaleUpperCase("es")
 }
 
-export function AchievementMedia({ name, variant = "landscape", className = "" }: AchievementMediaProps) {
+export function AchievementMedia({ name, variant = "landscape", className = "", src }: AchievementMediaProps) {
   const mark = achievementMark(name)
+  const [failed, setFailed] = useState<string>()
 
   return (
     <div
       aria-hidden="true"
-      className={`lb-achievement-media w-full ${aspectStyles[variant]} ${className}`.trim()}
+      className={`lb-achievement-media relative w-full ${aspectStyles[variant]} ${className}`.trim()}
       data-media-variant={variant}
     >
       <span className="lb-achievement-media__mark">
         {mark ?? <MaterialIcon name="emoji_events" className="size-[28%] min-h-6 min-w-6" />}
       </span>
+      {src && failed !== src ? (
+        // La URL relativa privada conserva las cookies y evita el optimizador/proxy público.
+        // eslint-disable-next-line @next/next/no-img-element
+        <img src={src} alt="" loading="lazy" className="absolute inset-0 z-10 size-full bg-[var(--team-surface-low)] object-contain" onError={() => setFailed(src)} />
+      ) : null}
     </div>
   )
 }

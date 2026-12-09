@@ -1,5 +1,7 @@
 @import "tailwindcss";
 @import "./styles/lockerboard-tokens.css";
+* { scrollbar-width: none; }
+*::-webkit-scrollbar { display: none; }
 * { box-sizing:border-box; } html { background:var(--paper); scroll-behavior:smooth; } body { background:var(--paper); color:var(--ink); font-family:var(--font-dm-sans),sans-serif; min-height:100vh; } ::selection { background:var(--gold-pale); color:var(--ink); }
 :focus-visible { outline:3px solid var(--coral); outline-offset:3px; }
 button,a,input { transition:color 180ms ease,background-color 180ms ease,border-color 180ms ease,transform 180ms ease,box-shadow 180ms ease; }
@@ -15,13 +17,18 @@ button,a,input { transition:color 180ms ease,background-color 180ms ease,border-
   font-family: var(--lb-font-body);
 }
 
+.team-theme .lb-workspace-navigation { background-image:linear-gradient(180deg,var(--lb-color-bg-shell),var(--team-surface-lowest)); }
+.team-theme .lb-workspace-navigation .lb-navigation-section { background-image:radial-gradient(ellipse 70% 24px at 50% 0,color-mix(in srgb,var(--team-line) 30%,transparent),transparent); background-size:100% 24px; background-repeat:no-repeat; }
+@media (min-width:768px) { .team-theme .lb-workspace-navigation { background-image:linear-gradient(90deg,var(--lb-color-bg-shell) calc(100% - 24px),var(--team-surface-lowest)); } }
 .team-theme .team-display { font-family: var(--lb-font-display); font-stretch: condensed; text-transform: uppercase; }
 .team-theme .team-eyebrow { margin: 0 0 .5rem; color: var(--team-muted); font-size: .6875rem; font-weight: 700; letter-spacing: .1em; line-height: 1.2; text-transform: uppercase; }
 .team-theme .team-eyebrow.is-orange { color: var(--team-orange); }
-.team-theme .lb-team-identity-header { position:relative; isolation:isolate; overflow:hidden; background-color:var(--lb-color-bg-shell); background-image:linear-gradient(90deg,rgba(6,20,25,.98),rgba(2,13,18,.86) 56%,rgba(6,20,25,.96)),repeating-linear-gradient(135deg,rgba(255,255,255,.025) 0 1px,transparent 1px 8px); }
-.team-theme .lb-team-identity-header::before { content:""; position:absolute; top:-95%; right:18%; width:22%; height:280%; z-index:-1; background:rgba(237,7,25,.14); transform:skewX(-18deg); }
-.team-theme .lb-team-identity-header::after { content:""; position:absolute; right:2%; bottom:-110%; width:24rem; aspect-ratio:1; z-index:-1; border:1px solid rgba(245,243,237,.055); border-radius:50%; box-shadow:0 0 0 2.5rem rgba(237,7,25,.025),0 0 0 5rem rgba(245,243,237,.018); }
+.team-theme .lb-team-identity-header { position:relative; isolation:isolate; overflow:hidden; background-color:var(--lb-color-bg-shell); background-image:linear-gradient(90deg,rgba(3,17,22,.72),rgba(3,17,22,.5) 56%,rgba(3,17,22,.16)),url("/images/lockerboard-workspace-banner-generic-v1.webp"); background-position:center,center 35%; background-size:cover; background-repeat:no-repeat; }
 .team-theme .lb-team-identity-header__content { position:relative; z-index:1; }
+.team-theme .lb-team-identity-header::after { content:""; position:absolute; inset:auto 0 0; height:3rem; pointer-events:none; background:linear-gradient(180deg,transparent,var(--team-surface-lowest)); }
+.team-theme .lb-section-title { font-family:var(--banner-heading),var(--lb-font-display); font-size:clamp(2rem,4.2vw,3.75rem); font-weight:600; line-height:1.03; letter-spacing:-.025em; text-transform:uppercase; }
+@media (min-width:1024px) { .team-theme .lb-section-title { transform:scaleX(.9); transform-origin:left center; } }
+@media (max-width:1023px) { .team-theme .lb-team-identity-header::before { content:""; position:absolute; inset:0; pointer-events:none; background:rgba(3,17,22,.35); } }
 .team-theme .team-surface { border: var(--lb-border-width) solid var(--team-line); border-radius: var(--lb-radius-panel); background: linear-gradient(135deg, var(--team-surface-low), var(--team-surface)); box-shadow: var(--lb-inset-highlight); }
 .team-theme .team-texture { background-image: radial-gradient(rgba(255,255,255,.026) .8px, transparent .8px); background-size: 5px 5px; }
 .team-theme .lb-avatar-placeholder { position:relative; isolation:isolate; display:inline-grid; flex:none; place-items:center; overflow:hidden; border:1px solid var(--team-outline-strong); border-radius:50%; color:var(--team-text); background-color:var(--team-surface-strong); background-image:radial-gradient(circle at 32% 24%,rgba(237,7,25,.24),transparent 44%),repeating-linear-gradient(135deg,rgba(255,255,255,.035) 0 1px,transparent 1px 5px); box-shadow:var(--lb-inset-highlight); }

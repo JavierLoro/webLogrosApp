@@ -3,6 +3,8 @@ import { z } from "zod"
 import { AppError } from "../errors/AppError"
 import { crearLogroSchema } from "../schemas/logros"
 import { crearPropuestaSchema } from "../schemas/propuestas"
+import { recordParticipation } from "./participation"
+import { recordAdminNotifications } from "./playerNotificationEvents"
 import { draftFieldsSchema } from "../schemas/drafts"
 import { lockMediaJobCoordination } from "./mediaJobCoordination"
 import { cancelActiveTargetJobs } from "./mediaJobCancellation"
@@ -10,6 +12,8 @@ import { imageTargetKey } from "./mediaTargets"
 import { mediaAssetVariantSchema, type MediaPublicationStore } from "./mediaPublication"
 import { headPrivateMediaImage } from "./mediaImageRead"
 import prisma from "./prisma"
+import { assertReadyVariationImage, lockCommunityLineage } from "./communityMedia"
+import { assertCommunityDefinitionAllowed } from "./communityContent"
 
 export const DRAFT_LIMIT = 3
 export const draftSelect = { id: true, purpose: true, status: true, fields: true, version: true, createdAt: true, updatedAt: true, resultId: true, submittedVersion: true } as const
@@ -17,7 +21,7 @@ export const draftSelect = { id: true, purpose: true, status: true, fields: true
 // 📚 La cuota global usa User como mutex; las membresías distintas no bastarían para serializar dos equipos.
 export async function lockDraftOwner(tx: Prisma.TransactionClient, userId: number, teamId: number, admin = false) {
   await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${userId} FOR UPDATE`
-  const members = await tx.$queryRaw<Array<{ role: string }>>`SELECT "role" FROM "TeamMembership" WHERE "userId" = ${userId} AND "teamId" = ${teamId} FOR UPDATE`
+  const members = await tx.$queryRaw<Array<{ role: string }>>`SELECT "role" FROM "TeamMembership" WHERE "userId" = ${userId} AND "teamId" = ${teamId} AND "archivedAt" IS NULL FOR UPDATE`
   if (!members[0]) throw new AppError(403, "No perteneces a este equipo")
   if (admin && members[0].role !== "TEAM_ADMIN") throw new AppError(403, "La publicación directa requiere administrador")
   return members[0]
@@ -79,11 +83,11 @@ export async function assertReadyImage(assetId: string | null, teamId: number, s
 export async function submitDraft(userId: number, teamId: number, id: string, version: number, purpose: AchievementDraftPurpose, store: MediaPublicationStore, db: PrismaClient = prisma) {
   const snapshot = await db.achievementDraft.findFirst({ where: { id, userId, teamId } })
   const member = await db.teamMembership.findUnique({ where: { userId_teamId: { userId, teamId } } })
-  if (!member) throw new AppError(403, "No perteneces a este equipo")
+  if (!member || member.archivedAt !== null) throw new AppError(403, "No perteneces a este equipo")
   if (purpose === "DIRECT" && member.role !== "TEAM_ADMIN") throw new AppError(403, "La publicación directa requiere administrador")
   if (!snapshot) throw new AppError(404, "Borrador no encontrado")
   if (snapshot.purpose !== purpose) throw new AppError(409, "La finalidad del borrador no coincide")
-  if (snapshot.status === "DRAFT") await assertReadyImage(snapshot.imageAssetId, teamId, store, db)
+  if (snapshot.status === "DRAFT" && snapshot.imageAssetId) await assertReadyImage(snapshot.imageAssetId, teamId, store, db)
   return db.$transaction(async tx => {
     await lockDraftOwner(tx, userId, teamId, purpose === "DIRECT")
     const row = await lockDraft(tx, userId, teamId, id)
@@ -93,19 +97,30 @@ export async function submitDraft(userId: number, teamId: number, id: string, ve
       if (!result) throw new AppError(409, "El resultado ya no está disponible")
       return result
     }
-    if (row.status !== "DRAFT" || row.version !== version || row.imageAssetId !== snapshot.imageAssetId) throw new AppError(409, "La versión del borrador cambió")
+    if (row.status !== "DRAFT" || row.version !== version || row.imageAssetId !== snapshot.imageAssetId || row.originVersionId !== snapshot.originVersionId) throw new AppError(409, "La versión del borrador cambió")
+    if (row.originVersionId) await lockCommunityLineage(tx, row.originVersionId)
     await lockMediaJobCoordination(tx)
     if (await tx.mediaJob.count({ where: { activeResourceKey: imageTargetKey({ kind: "draft", teamId, id }) } })) throw new AppError(409, "Hay una sustitución de imagen activa")
-    if (!row.imageAssetId || !await tx.mediaAsset.findFirst({ where: { id: row.imageAssetId, teamId, state: "READY" } })) throw new AppError(409, "Se requiere una imagen lista")
+    if (row.imageAssetId && !await tx.mediaAsset.findFirst({ where: { id: row.imageAssetId, teamId, state: "READY" } })) throw new AppError(409, "Se requiere una imagen lista")
+    // 📚 La imagen heredada solo procede de una versión ya fijada por el servidor y autorizada bajo lock.
+    const inherited = !row.imageAssetId && row.originVersionId ? await assertReadyVariationImage(tx, row.originVersionId, store, false) : null
+    if (!row.imageAssetId && !inherited) throw new AppError(409, "Se requiere una imagen lista")
     const parsed = (purpose === "DIRECT" ? crearLogroSchema : crearPropuestaSchema).safeParse(row.fields)
     if (!parsed.success) throw new AppError(400, "Completa los campos del borrador antes de enviarlo")
+    // 📚 Se comparan los campos efectivos para no restaurar texto heredado bloqueado tras moderación.
+    if (row.originVersionId) await assertCommunityDefinitionAllowed(tx, null, parsed.data, row.imageAssetId ?? inherited!.id, row.originVersionId)
     if (purpose === "PROPOSAL" && await tx.propuestaLogro.count({ where: { userId, teamId, status: "PENDING" } }) >= 5) throw new AppError(409, "Ya tienes 5 propuestas pendientes en este equipo")
     const imageAssetId = row.imageAssetId
     // 📚 Resultado y traslado de referencia comparten commit: ninguna lectura externa observa las referencias intermedias.
-    const result = purpose === "DIRECT"
-      ? await tx.logro.create({ data: { ...crearLogroSchema.parse(parsed.data), teamId, imageAssetId } })
-      : await tx.propuestaLogro.create({ data: { ...crearPropuestaSchema.parse(parsed.data), teamId, userId, imageAssetId } })
+    const definition = purpose === "DIRECT" ? crearLogroSchema.parse(parsed.data) : null
+    const result = definition
+      ? await tx.logro.create({ data: { ...definition, levels: definition.levels ? { create: definition.levels } : undefined, teamId, imageAssetId, originVersionId: row.originVersionId, sharedImageAssetId: inherited?.id, authorUserId: userId } })
+      : await tx.propuestaLogro.create({ data: { ...crearPropuestaSchema.parse(parsed.data), teamId, userId, imageAssetId, originVersionId: row.originVersionId } })
     await tx.achievementDraft.update({ where: { id }, data: { imageAssetId: null, status: purpose === "DIRECT" ? "PUBLISHED" : "SUBMITTED", submittedVersion: version, resultId: result.id } })
+    if (purpose === "PROPOSAL") {
+      await recordParticipation(tx, teamId, userId)
+      await recordAdminNotifications(tx, teamId, userId, "ADMIN_PROPOSAL_CREATED", result.id, result.createdAt)
+    }
     return result
   })
 }

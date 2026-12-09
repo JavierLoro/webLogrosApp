@@ -28,7 +28,7 @@ router.post("/join", authMiddleware, async (req, res) => {
         const invitation = await tx.teamInvitation.findUnique({ where: { tokenHash } })
         if (!invitation || invitation.revokedAt || invitation.expiresAt <= new Date()) throw new AppError(400, "La invitación no es válida o ha caducado")
         const existing = await tx.teamMembership.findUnique({ where: { userId_teamId: { userId: req.userId!, teamId: invitation.teamId } } })
-        if (existing) return existing
+        if (existing && existing.archivedAt === null) return existing
         // 📚 updateMany con `uses < maxUses` es un compare-and-set SQL atómico: solo una
         //    transacción puede convertir el último cupo de 0 disponible a 1 consumido.
         const consumed = await tx.teamInvitation.updateMany({
@@ -36,7 +36,10 @@ router.post("/join", authMiddleware, async (req, res) => {
           data: { uses: { increment: 1 } },
         })
         if (consumed.count !== 1) throw new AppError(400, "La invitación no es válida o ha caducado")
-        return tx.teamMembership.create({ data: { userId: req.userId!, teamId: invitation.teamId, role: "PLAYER" } })
+        // 📚 Reingresar recupera la ficha, pero una invitación no restaura privilegios administrativos antiguos.
+        return existing
+          ? tx.teamMembership.update({ where: { id: existing.id }, data: { archivedAt: null, role: "PLAYER" } })
+          : tx.teamMembership.create({ data: { userId: req.userId!, teamId: invitation.teamId, role: "PLAYER" } })
       }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable })
       break
     } catch (error) {

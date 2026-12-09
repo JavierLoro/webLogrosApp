@@ -1,4 +1,5 @@
 import express from "express"
+import { lockActiveAccess } from "../lib/membershipLifecycle"
 import crypto from "node:crypto"
 import prisma from "../lib/prisma"
 import { authMiddleware } from "../middleware/auth"
@@ -8,8 +9,18 @@ import { validate } from "../middleware/validate"
 import { crearTeamRequestSchema } from "../schemas/teamRequests"
 import { requireSuperAdmin } from "../middleware/requireSuperAdmin"
 import { visibleAchievementWhere } from "../lib/achievementVisibility"
+import { requireCommunitySport } from "../lib/communityCatalog"
 
 const router = express.Router()
+
+// 📚 Los catálogos son comunes, pero siguen sujetos a la sesión y al control de edad.
+router.get("/catalogos", authMiddleware, async (_req, res) => {
+  const [deportes, categorias] = await Promise.all([
+    prisma.communitySport.findMany({ orderBy: { nombre: "asc" } }),
+    prisma.communityCategory.findMany({ orderBy: { nombre: "asc" } }),
+  ])
+  res.json({ deportes, categorias })
+})
 
 // 📚 normalize("NFD") separa letra y acento; después eliminamos la marca y reducimos
 //    cualquier separador a un solo guion para obtener una URL estable sin dependencias.
@@ -46,8 +57,10 @@ router.post("/solicitudes/:id/rechazar", authMiddleware, requireSuperAdmin, asyn
 router.get("/", authMiddleware, requireSuperAdmin, async (_req, res) => {
   const teams = await prisma.team.findMany({
     orderBy: { nombre: "asc" },
-    include: {
-      _count: { select: { miembros: true, logros: true } },
+    // 📚 Proyectar explícitamente conserva el contrato público al añadir referencias privadas como logoAssetId.
+    select: {
+      id: true, slug: true, nombre: true, deporte: true,
+      _count: { select: { miembros: { where: { archivedAt: null } }, logros: true } },
     },
   })
   res.json(teams)
@@ -81,7 +94,10 @@ router.post("/solicitudes/:id/aceptar", authMiddleware, requireSuperAdmin, async
       data: {
         nombre: request.teamName,
         slug: finalSlug,
+        ownerUserId: request.userId,
+        deporteId: request.deporteId,
       },
+      select: { id: true, slug: true, nombre: true, deporte: true },
     })
     await tx.teamMembership.create({
       data: {
@@ -106,11 +122,13 @@ router.post("/solicitudes/:id/aceptar", authMiddleware, requireSuperAdmin, async
 // 📚 La cadena de middleware autentica antes de validar y escribir: la solicitud siempre
 //    queda vinculada al userId del JWT, nunca a una identidad enviada en el formulario.
 router.post("/solicitudes", authMiddleware, validate(crearTeamRequestSchema), async (req, res) => {
-  const { teamName, officialEmail, message } = req.body as {
+  const { teamName, officialEmail, message, deporteId } = req.body as {
     teamName: string
     officialEmail: string
     message: string
+    deporteId: string
   }
+  await requireCommunitySport(deporteId)
   // 📚 Filtrar por PENDING permite volver a solicitar tras un rechazo, pero evita dos
   //    solicitudes activas del mismo usuario; 409 representa ese conflicto de estado.
   const existingRequest = await prisma.teamRequest.findFirst({ where: { userId: req.userId, status: "PENDING" } })
@@ -123,36 +141,38 @@ router.post("/solicitudes", authMiddleware, validate(crearTeamRequestSchema), as
       teamName,
       officialEmail,
       message,
+      deporteId,
     },
   })
   res.status(201).json(request)
 })
 
 // 📚 Autenticación y autorización se componen: solo el SUPER_ADMIN accede a la cola.
-//    El select anidado evita devolver el hash de contraseña del usuario relacionado.
+//    El select anidado excluye correo de acceso y credenciales; officialEmail es el contacto aportado.
 router.get("/solicitudes", authMiddleware, requireSuperAdmin, async (_req, res) => {
   const requests = await prisma.teamRequest.findMany({
     where: { status: "PENDING" },
     orderBy: { createdAt: "asc" },
-    include: { user: { select: { id: true, email: true } } },
+    include: { user: { select: { id: true } }, deporte: true },
   })
   res.json(requests)
 })
 
 router.get("/mis-equipos", authMiddleware, async (req, res) => {
   const memberships = await prisma.teamMembership.findMany({
-    where: { userId: req.userId },
+    where: { userId: req.userId, archivedAt: null },
     include: {
       team: {
         select: {
           slug: true,
           nombre: true,
+          deporte: true,
           // 📚 `_count` hace la agregación en PostgreSQL: obtenemos ambas estadísticas
           //    con la lista de equipos, sin descargar relaciones ni lanzar una consulta por tarjeta.
           _count: {
             select: {
               logros: { where: visibleAchievementWhere },
-              miembros: { where: { role: "PLAYER" } },
+              miembros: { where: { role: "PLAYER", archivedAt: null } },
             },
           },
         },
@@ -176,7 +196,7 @@ async function requireAdminTeam(slug: string, userId: number) {
   const membership = await prisma.teamMembership.findUnique({
     where: { userId_teamId: { userId, teamId: team.id } },
   })
-  if (membership?.role !== "TEAM_ADMIN") {
+  if (membership?.role !== "TEAM_ADMIN" || membership.archivedAt !== null) {
     throw new AppError(403, "Solo un administrador puede gestionar invitaciones")
   }
   return team
@@ -211,7 +231,9 @@ router.post("/:slug/invitaciones", authMiddleware, async (req, res) => {
     throw new AppError(400, "expiresInDays (1-30) y maxUses (1-100) no son válidos")
   }
   const token = crypto.randomBytes(24).toString("base64url")
-  const invitation = await prisma.teamInvitation.create({
+  const invitation = await prisma.$transaction(async tx => {
+    await lockActiveAccess(tx, team.id, req.userId!, true)
+    return tx.teamInvitation.create({
     data: {
       teamId: team.id,
       createdById: req.userId!,
@@ -220,6 +242,7 @@ router.post("/:slug/invitaciones", authMiddleware, async (req, res) => {
       expiresAt: new Date(Date.now() + expiresInDays * 86400000),
       maxUses,
     },
+    })
   })
   res.status(201).json({ token, team: { slug: team.slug, nombre: team.nombre }, expiresAt: invitation.expiresAt, maxUses })
 })

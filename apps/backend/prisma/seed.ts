@@ -179,6 +179,9 @@ async function main() {
       })
       userIds.set(userSeed.email, user.id)
     }
+    // 📚 El fixture declara el dueño por identidad conocida; no depende del orden de inserción.
+    await tx.team.update({ where: { id: teamIds.get("halcones")! }, data: { ownerUserId: userIds.get("test@halcones.com")! } })
+    await tx.team.update({ where: { id: teamIds.get("lobos")! }, data: { ownerUserId: null } })
 
     // 📚 Ana pertenece a ambos equipos: detecta agregados que olviden filtrar logro.teamId.
     const sharedUserId = userIds.get("ana@halcones.test")!
@@ -198,7 +201,9 @@ async function main() {
       // 📚 El fixture actual declara concesiones permanentes (seasonId NULL). Como la unicidad
       // 📚 condicional vive en SQL, buscamos la fila antes de actualizarla o crearla.
       const existingAward = await tx.userLogro.findFirst({ where: { userId, logroId, seasonId: null } })
-      const awardData = { userId, logroId, seasonId: null, fecha: fixtureDate(16 + Math.floor(index / 12), 9 + index % 12) }
+      // 📚 El fixture conserva los puntos de la concesión igual que la escritura real.
+      const logro = await tx.logro.findUniqueOrThrow({ where: { id: logroId }, select: { puntos: true } })
+      const awardData = { userId, logroId, seasonId: null, awardedPoints: logro.puntos, fecha: fixtureDate(16 + Math.floor(index / 12), 9 + index % 12) }
       if (existingAward) await tx.userLogro.update({ where: { id: existingAward.id }, data: awardData })
       else await tx.userLogro.create({ data: awardData })
     }

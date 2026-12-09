@@ -1,11 +1,11 @@
 import { resolve, join } from "node:path"
 import { Prisma, PrismaClient } from "@prisma/client"
 import { AppError } from "../errors/AppError"
-import { parseImageTarget } from "./mediaTargets"
+import { parseImageTarget, imageTargetKind, imageTargetMatches } from "./mediaTargets"
 import { executeClaimedMediaJob, MediaJobPreparationError } from "./mediaJobExecution"
 import { imageKindSchema } from "./mediaImageProtocol"
 import { claimNextQueuedMediaJob, type ClaimedMediaJob } from "./mediaJobClaims"
-import { publishClaimedAchievementImage, type MediaPublicationStore } from "./mediaPublication"
+import { publishClaimedImage, type MediaPublicationStore } from "./mediaPublication"
 import { cleanupTerminalMediaJobTemporaryFiles } from "./mediaTemporaryCleanup"
 import prisma from "./prisma"
 
@@ -135,7 +135,7 @@ export class MediaJobController {
     }
 
     const target = parseImageTarget(claim.resourceKey)
-    if (!target || claim.teamId === null || target.teamId !== claim.teamId || receipt.imageKind !== "achievement") {
+    if (!target || !imageTargetMatches(target, claim) || receipt.imageKind !== imageTargetKind(target)) {
       const terminal = await this.failBeforeExecution(claim, "UNSUPPORTED_TARGET")
       if (terminal) await this.cleanupConfirmedTerminal(claim.id)
       return
@@ -144,7 +144,7 @@ export class MediaJobController {
     try {
       await executeClaimedMediaJob(claim, {
         temporaryRoot: this.options.temporaryRoot,
-        kind: "achievement",
+        kind: imageTargetKind(target),
       }, { signal }, this.db)
     } catch (error) {
       if (error instanceof MediaJobPreparationError) {
@@ -158,7 +158,7 @@ export class MediaJobController {
     }
 
     try {
-      await publishClaimedAchievementImage(claim, {
+      await publishClaimedImage(claim, {
         temporaryRoot: this.options.temporaryRoot,
         signal,
       }, this.options.store, this.db)

@@ -10,25 +10,29 @@ export function useAuthSession() {
 
   useEffect(() => {
     let active = true
+    let sequence = 0
 
     async function refresh() {
+      const currentSequence = ++sequence
       try {
         const current = await getAuthSession()
-        if (active) setSession(current)
+        if (active && currentSequence === sequence) setSession(current)
       } catch {
-        if (active) setSession(null)
+        if (active && currentSequence === sequence) setSession(null)
       } finally {
-        if (active) setLoading(false)
+        if (active && currentSequence === sequence) setLoading(false)
       }
     }
 
+    function changed() { setLoading(true); setSession(null); void refresh() }
     void refresh()
-    window.addEventListener("auth-change", refresh)
-    window.addEventListener("storage", refresh)
+    window.addEventListener("auth-change", changed)
+    window.addEventListener("storage", changed)
     return () => {
       active = false
-      window.removeEventListener("auth-change", refresh)
-      window.removeEventListener("storage", refresh)
+      sequence++
+      window.removeEventListener("auth-change", changed)
+      window.removeEventListener("storage", changed)
     }
   }, [])
 

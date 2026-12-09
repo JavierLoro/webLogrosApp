@@ -255,11 +255,17 @@ export async function receiveMediaUpload(
       closeWaiters.push(waitForClose(file))
       file.on("limit", () => fail(new MediaUploadError("FILE_TOO_LARGE")))
       if (fileCount > 1) {
+        // 📚 Un archivo descartado sigue siendo un stream activo: consumir sus errores evita
+        // 📚 que el abort del parser convierta la causa HTTP original en una excepción global.
+        file.on("error", () => undefined)
         fail(new MediaUploadError("TOO_MANY_FILES"))
         file.resume()
         return
       }
       if (fieldName !== "image") {
+        // 📚 `resume()` no elimina el evento `error`; el listener conserva UNEXPECTED_FILE_FIELD
+        // 📚 como primera causa y absorbe el AbortError que Busboy puede emitir durante teardown.
+        file.on("error", () => undefined)
         fail(new MediaUploadError("UNEXPECTED_FILE_FIELD"))
         file.resume()
         return

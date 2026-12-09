@@ -9,7 +9,7 @@ async function resolveMembership(req: Request) {
   const membership = await prisma.teamMembership.findUnique({
     where: { userId_teamId: { userId: req.userId, teamId: req.team.id } },
   })
-  if (!membership) throw new AppError(403, "No perteneces a este equipo")
+  if (!membership || membership.archivedAt !== null) throw new AppError(403, "No perteneces a este equipo")
   return membership
 }
 

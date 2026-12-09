@@ -45,7 +45,8 @@ export async function admitReceivingMediaJob(
   try {
     result = await db.$transaction(async (tx): Promise<AdmissionResult> => {
       const target = parseImageTarget(input.resourceKey)
-      if (target && target.kind !== "achievement") await lockImageTarget(tx, target, input.ownerId)
+      if (target && target.teamId !== (input.teamId ?? null)) throw new AppError(400, "El destino no pertenece al equipo del trabajo")
+      if (target) await lockImageTarget(tx, target, input.ownerId)
       await lockMediaJobCoordination(tx)
       // 📚 Los QUEUED vencidos se hacen terminales antes de contar, y el retorno discriminado
       // 📚 permite confirmar esa limpieza incluso cuando después la admisión resulte llena.

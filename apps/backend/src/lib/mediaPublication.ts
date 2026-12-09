@@ -6,7 +6,7 @@ import { Prisma, PrismaClient } from "@prisma/client"
 import { Readable } from "node:stream"
 import { z } from "zod"
 import { AppError } from "../errors/AppError"
-import { parseImageTarget, imageObjectKey, lockImageTarget, type ImageTarget } from "./mediaTargets"
+import { parseImageTarget, imageObjectKey, imageReferenceCount, imageTargetKind, imageTargetMatches, lockImageTarget, type ImageTarget } from "./mediaTargets"
 import { imageManifestSchema, type ImageManifest } from "./mediaImageProtocol"
 import type { ClaimedMediaJob } from "./mediaJobClaims"
 import { cleanupMediaAssetCleanup } from "./mediaAssetCleanup"
@@ -36,7 +36,7 @@ export const mediaAssetVariantSchema = z.object({
 export type MediaAssetVariant = z.infer<typeof mediaAssetVariantSchema>
 
 const claimSchema = z.object({
-  id: z.string().uuid(), ownerId: z.number().int().positive(), teamId: z.number().int().positive(),
+  id: z.string().uuid(), ownerId: z.number().int().positive(), teamId: z.number().int().positive().nullable(),
   resourceKey: z.string().min(1).max(255), slot: z.union([z.literal(1), z.literal(2)]),
   executionToken: z.string().uuid(), startedAt: z.date(),
 }).strict()
@@ -212,6 +212,7 @@ async function reservePublication(
       await tx.mediaAsset.create({
         data: {
           id: assetId, jobId: claim.id, teamId: claim.teamId,
+          globalOwnerId: target.kind === "userAvatar" ? target.id : null,
           variants: plan.map(({ metadata }) => metadata) as unknown as Prisma.InputJsonArray,
         },
       })
@@ -279,8 +280,8 @@ async function terminalizeUnassociated(
   }
 }
 
-// 📚 Publicar es un paso one-shot: reserva y diario en PostgreSQL preceden S3, y la referencia del catálogo solo cambia tras verificar los bytes.
-export async function publishClaimedAchievementImage(
+// 📚 Publicar es un paso one-shot: reserva y diario en PostgreSQL preceden S3; el destino solo cambia tras verificar los bytes.
+export async function publishClaimedImage(
   claimInput: ClaimedMediaJob,
   workspaceInput: { temporaryRoot: string; signal?: AbortSignal },
   store: MediaPublicationStore,
@@ -294,7 +295,7 @@ export async function publishClaimedAchievementImage(
   if (!job || job.status !== "PUBLISHING" || job.ownerId !== claim.ownerId || job.teamId !== claim.teamId
     || job.resourceKey !== claim.resourceKey || job.processingSlot !== claim.slot
     || job.executionToken !== claim.executionToken || job.processingStartedAt?.getTime() !== claim.startedAt.getTime()
-    || job.imageKind !== "achievement" || job.publisherStartedAt) {
+    || !["achievement", "logo", "avatar"].includes(job.imageKind ?? "") || job.publisherStartedAt) {
     throw new AppError(409, "La toma no está disponible para publicación")
   }
   if (job.cancelRequestedAt) {
@@ -307,10 +308,10 @@ export async function publishClaimedAchievementImage(
   try {
     if (parsedWorkspace.data.signal?.aborted) throw new AppError(409, "Se canceló la publicación de la imagen")
     const parsedTarget = parseImageTarget(job.resourceKey)
-    if (!parsedTarget || parsedTarget.teamId !== claim.teamId) throw new AppError(409, "El destino del trabajo no es un logro válido")
+    if (!parsedTarget || !imageTargetMatches(parsedTarget, claim) || job.imageKind !== imageTargetKind(parsedTarget)) throw new AppError(409, "El destino del trabajo no es válido")
     target = parsedTarget
     const manifestResult = imageManifestSchema.safeParse(job.resultManifest)
-    if (!manifestResult.success || manifestResult.data.kind !== "achievement") throw new AppError(422, "El manifiesto de la imagen no es válido")
+    if (!manifestResult.success || manifestResult.data.kind !== job.imageKind) throw new AppError(422, "El manifiesto de la imagen no es válido")
     if (!job.resultDirectory || !job.resultManifest) throw new AppError(422, "El trabajo no conserva un resultado procesado")
     if (!job.inputDirectory) throw new AppError(422, "El trabajo no conserva su directorio de entrada")
     workspace = await validateWorkspace(parsedWorkspace.data.temporaryRoot, claim.id, job.inputDirectory, job.resultDirectory)
@@ -372,25 +373,35 @@ export async function publishClaimedAchievementImage(
       const currentJob = await tx.mediaJob.findFirst({ where: jobWhere(claim, publisherStartedAt), select: { cancelRequestedAt: true } })
       if (!currentJob || currentJob.cancelRequestedAt) throw new PublicationCancellationError()
       if (parsedWorkspace.data.signal?.aborted) throw new PublicationCancellationError()
-      const staging = await tx.mediaAsset.findFirst({ where: { id: assetId, jobId: claim.id, teamId: claim.teamId, state: "STAGING" }, select: { id: true } })
+      const staging = await tx.mediaAsset.findFirst({ where: { id: assetId, jobId: claim.id, teamId: claim.teamId, globalOwnerId: target.kind === "userAvatar" ? claim.ownerId : null, state: "STAGING" }, select: { id: true } })
       if (!staging) throw new AppError(409, "El asset o el destino dejó de estar disponible")
       let oldCleanupId: string | null = null
       if (oldAssetId) {
-        const old = await tx.mediaAsset.findUnique({ where: { id: oldAssetId }, select: { id: true, state: true, variants: true } })
+        const old = await tx.mediaAsset.findUnique({ where: { id: oldAssetId }, select: { state: true } })
         if (!old || old.state !== "READY") throw new AppError(409, "La imagen anterior no está en un estado válido")
-        const oldVariants = z.array(mediaAssetVariantSchema).min(1).max(3).parse(old.variants)
-        await tx.mediaAsset.update({ where: { id: old.id }, data: { state: "RETIRED" } })
-        const cleanup = await tx.mediaAssetCleanup.create({ data: { assetId: old.id, keys: oldVariants.map(({ key }) => key) } })
-        oldCleanupId = cleanup.id
       }
       await tx.mediaAsset.update({ where: { id: assetId }, data: { state: "READY" } })
       // 📚 La imagen cambia la versión del borrador: una pestaña con texto anterior no puede enviarlo por accidente.
-      const associated = target.kind === "achievement"
-        ? await tx.logro.updateMany({ where: { id: target.id, teamId: target.teamId, imageAssetId: oldAssetId }, data: { imageAssetId: assetId } })
+      const associated = target.kind === "userAvatar"
+        ? await tx.user.updateMany({ where: { id: target.id, avatarAssetId: oldAssetId }, data: { avatarAssetId: assetId } })
+        : target.kind === "memberAvatar"
+        ? await tx.teamMembership.updateMany({ where: { id: target.id, teamId: target.teamId, userId: claim.ownerId, archivedAt: null, avatarAssetId: oldAssetId }, data: { avatarAssetId: assetId } })
+        : target.kind === "logo"
+        ? await tx.team.updateMany({ where: { id: target.teamId, logoAssetId: oldAssetId }, data: { logoAssetId: assetId } })
+        : target.kind === "achievement"
+        ? await tx.logro.updateMany({ where: { id: target.id, teamId: target.teamId, imageAssetId: oldAssetId }, data: { imageAssetId: assetId, sharedImageAssetId: null } })
         : target.kind === "draft"
           ? await tx.achievementDraft.updateMany({ where: { id: target.id, teamId: target.teamId, userId: claim.ownerId, status: "DRAFT", imageAssetId: oldAssetId }, data: { imageAssetId: assetId, version: { increment: 1 } } })
           : await tx.propuestaLogro.updateMany({ where: { id: target.id, teamId: target.teamId, userId: claim.ownerId, status: "PENDING", imageRepairAllowed: true, imageAssetId: null }, data: { imageAssetId: assetId, imageRepairAllowed: false } })
       if (associated.count !== 1) throw new AppError(409, "El destino cambió antes de asociar la imagen")
+      // 📚 Contar después del traslado conserva READY si otro recurso todavía necesita la imagen anterior.
+      if (oldAssetId && await imageReferenceCount(tx, oldAssetId) === 0) {
+        const old = await tx.mediaAsset.findUniqueOrThrow({ where: { id: oldAssetId }, select: { variants: true } })
+        const oldVariants = z.array(mediaAssetVariantSchema).min(1).max(3).parse(old.variants)
+        await tx.mediaAsset.update({ where: { id: oldAssetId }, data: { state: "RETIRED" } })
+        const cleanup = await tx.mediaAssetCleanup.create({ data: { assetId: oldAssetId, keys: oldVariants.map(({ key }) => key) } })
+        oldCleanupId = cleanup.id
+      }
       const completed = await tx.mediaJob.updateMany({
         where: jobWhere(claim, publisherStartedAt),
         data: {
@@ -424,3 +435,6 @@ export async function publishClaimedAchievementImage(
 
   return { id: claim.id, status: "SUCCEEDED", assetId, cancellation: parsedWorkspace.data.signal?.aborted ? "too_late" : "none" }
 }
+
+// 📚 El alias conserva los llamadores y pruebas del catálogo al incorporar logos al mismo protocolo.
+export const publishClaimedAchievementImage = publishClaimedImage

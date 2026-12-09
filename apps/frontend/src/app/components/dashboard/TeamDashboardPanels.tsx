@@ -6,7 +6,7 @@ import { PlayerAvatar } from "@/app/components/team/PlayerAvatar"
 import { SectionHeader } from "@/app/components/team/SectionHeader"
 import { TeamSurface } from "@/app/components/team/TeamPrimitives"
 import MaterialIcon, { type MaterialIconName } from "@/app/components/ui/icons/MaterialIcon"
-import type { DashboardAchievement, DashboardAward, DashboardPlayer, DashboardTotals, TeamDashboard } from "@/types/api"
+import type { DashboardAchievement, DashboardAward, DashboardTotals, TeamDashboard } from "@/types/api"
 
 const numberFormatter = new Intl.NumberFormat("es-ES")
 const decimalFormatter = new Intl.NumberFormat("es-ES", { maximumFractionDigits: 1, minimumFractionDigits: 1 })
@@ -195,7 +195,7 @@ export function RecentAwardsPanel({ awards, className = "" }: PanelProps & { awa
         <ul className="mt-1">
           {visibleAwards.map((award) => (
             <li key={award.id} className="flex h-12 min-w-0 items-center gap-3 border-b border-[var(--team-line)] last:border-b-0">
-              <PlayerAvatar name={award.user.displayName} size="table" />
+              <PlayerAvatar userId={award.user.historical ? undefined : award.user.id} name={award.user.displayName} size="table" />
               <div className="min-w-0">
                 <p
                   className="truncate text-sm leading-5 text-[var(--team-text)]"
@@ -236,7 +236,7 @@ export function RecentAchievementsPanel({ achievements, slug, className = "" }: 
               href={`/equipos/${slug}/logros/${achievement.id}`}
               className="group flex min-w-0 flex-col rounded-[var(--lb-radius-control)] border border-[var(--team-line)] bg-[var(--team-surface-low)] p-2 hover:border-[var(--team-outline-strong)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--lb-color-focus)]"
             >
-              <AchievementMedia name={achievement.nombre} variant="landscape" />
+              <AchievementMedia name={achievement.nombre} src={`/api/equipos/${encodeURIComponent(slug)}/logros/${achievement.id}/imagen?size=640`} variant="landscape" />
               <p className="mt-2 truncate text-[0.6875rem] font-semibold uppercase tracking-[0.08em] text-[var(--team-primary)]">{achievement.categoria || "Logro"}</p>
               <h3 className="team-display mt-1 line-clamp-2 text-base font-extrabold leading-[1.1] text-[var(--team-text)]">{achievement.nombre}</h3>
               <p className="mt-1 line-clamp-2 text-xs leading-4 text-[var(--team-muted)]">{achievement.descripcion || "Sin descripción"}</p>
@@ -285,20 +285,21 @@ export function PersonalSummaryPanel({ summary, catalogCount, slug, className = 
                 <div className="flex items-center gap-2"><dd className="font-semibold tabular-nums text-[var(--team-muted)]">{summary.progressCounts.notStarted}</dd><dt>Sin empezar</dt></div>
                 <div className="flex items-center gap-2"><dd className="font-semibold tabular-nums text-[var(--lb-color-warning)]">{summary.progressCounts.inProgress}</dd><dt>En progreso</dt></div>
                 <div className="flex items-center gap-2"><dd className="font-semibold tabular-nums text-[var(--team-primary)]">{summary.progressCounts.eligible}</dd><dt>Pendientes de concesión</dt></div>
+                {!!summary.progressCounts.unavailable && <div className="flex items-center gap-2"><dd>{summary.progressCounts.unavailable}</dd><dt>Sin avance histórico disponible</dt></div>}
               </> : <div className="flex items-center gap-2"><span aria-hidden="true" className="size-2.5 shrink-0 rounded-full bg-[#65747c]" /><dd className="font-semibold tabular-nums text-[var(--team-muted)]">{remaining}</dd><dt>Pendientes</dt></div>}
             </dl>
           </div>
         </div>
         <dl className="flex flex-wrap gap-x-6 gap-y-2 text-xs text-[var(--team-muted)]">
           <div className="flex items-baseline gap-1.5"><dt>Puntos</dt><dd className={`${participationHeading.className} text-lg font-medium tabular-nums text-[var(--team-text)]`}>{formatNumber(summary.puntos)}</dd></div>
-          <div className="flex items-baseline gap-1.5"><dt>Posición</dt><dd className={`${participationHeading.className} text-lg font-medium tabular-nums text-[var(--team-text)]`}>#{summary.position}</dd></div>
+          <div className="flex items-baseline gap-1.5"><dt>Posición</dt><dd className={`${participationHeading.className} text-lg font-medium tabular-nums text-[var(--team-text)]`}>{summary.position == null ? "—" : `#${summary.position}`}</dd></div>
         </dl>
       </div>
     </TeamSurface>
   )
 }
 
-export function TopPlayersPanel({ players, slug, className = "" }: PanelProps & { players: DashboardPlayer[]; slug: string }) {
+export function TopPlayersPanel({ players, slug, className = "" }: PanelProps & { players: TeamDashboard["topPlayers"]; slug: string }) {
   const action = (
     <Link
       href={`/equipos/${slug}/ranking`}
@@ -321,7 +322,7 @@ export function TopPlayersPanel({ players, slug, className = "" }: PanelProps & 
               >
                 {player.position}
               </span>
-              <PlayerAvatar name={player.displayName} size="session" />
+              <PlayerAvatar userId={player.historical ? undefined : player.id} name={player.displayName} size="session" />
               <div className="min-w-0">
                 <p className="truncate text-sm font-semibold text-[var(--team-text)]" title={player.displayName}>{player.displayName}</p>
                 <p className="mt-0.5 text-xs text-[var(--team-muted)]">{formatNumber(player.puntos)} puntos</p>

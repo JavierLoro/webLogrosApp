@@ -1,38 +1,55 @@
 "use client"
 
 import Link from "next/link"
-import { type FormEvent, useRef, useState } from "react"
+import { type FormEvent, useEffect, useRef, useState } from "react"
 import { AuthError, AuthField, AuthFormHeader, AuthSubmitButton, AuthTextArea } from "@/app/components/auth/AuthFields"
 import { AuthLayout } from "@/app/components/auth/AuthLayout"
 import { OnboardingSessionActions } from "@/app/components/onboarding/OnboardingHeader"
 import { ApiError, apiFetch } from "@/lib/api"
+import { useSports } from "@/app/components/onboarding/useSports"
+import { selectedSport } from "@/app/components/onboarding/sportSelection"
 
 export default function SolicitarAccesoPage() {
   const [teamName, setTeamName] = useState("")
   const [officialEmail, setOfficialEmail] = useState("")
   const [message, setMessage] = useState("")
+  const [sport, setSport] = useState("")
+  const { sports, error: sportsError, retry } = useSports()
   const [error, setError] = useState("")
   const [errorStatus, setErrorStatus] = useState<number | null>(null)
   const [sent, setSent] = useState(false)
   const [saving, setSaving] = useState(false)
   const savingRef = useRef(false)
+  const requestRef = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const invalidate = () => { requestRef.current?.abort(); setSport("") }
+    window.addEventListener("auth-change", invalidate)
+    return () => { requestRef.current?.abort(); window.removeEventListener("auth-change", invalidate) }
+  }, [])
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (savingRef.current) return
+    const deporteId = selectedSport(sport, sports)
+    if (deporteId === null) { setError("Selecciona un deporte disponible."); return }
 
     savingRef.current = true
     setError("")
     setErrorStatus(null)
     setSaving(true)
+    const controller = new AbortController()
+    requestRef.current = controller
 
     try {
       await apiFetch("/api/equipos/solicitudes", {
         method: "POST",
-        body: JSON.stringify({ teamName, officialEmail, message }),
+        signal: controller.signal,
+        body: JSON.stringify({ teamName, officialEmail, message, deporteId }),
       })
       setSent(true)
     } catch (cause: unknown) {
+      if (controller.signal.aborted) return
+      if (cause instanceof ApiError && (cause.status === 401 || cause.status === 403)) { setSport(""); window.dispatchEvent(new Event("auth-change")) }
       setErrorStatus(cause instanceof ApiError ? cause.status : 500)
       setError(
         cause instanceof ApiError && cause.status === 401
@@ -78,6 +95,15 @@ export default function SolicitarAccesoPage() {
           required
         />
 
+        <label htmlFor="request-sport" className="mt-5 block">
+          <span className="mb-2 block text-sm font-medium text-[var(--lb-color-text-primary)]">Deporte</span>
+          <select id="request-sport" value={sport} onChange={(event) => setSport(event.target.value)} disabled={saving || !sports} required className="min-h-12 w-full rounded-[var(--lb-radius-control)] border border-[var(--lb-color-border)] bg-[var(--lb-color-bg-deep)] px-3.5 py-2.5 text-base text-[var(--lb-color-text-primary)] focus-visible:outline-2 focus-visible:outline-[var(--lb-color-focus)] disabled:opacity-65">
+            <option value="">Selecciona un deporte</option>
+            {sports?.map((item) => <option key={item.id} value={item.id}>{item.nombre}</option>)}
+          </select>
+        </label>
+        {sportsError ? <div><AuthError id="sports-error">{sportsError}</AuthError><button type="button" onClick={retry} className="mt-2 text-sm underline">Reintentar</button></div> : !sports ? <p role="status" className="mt-2 text-sm">Cargando deportes…</p> : sports.length === 0 ? <p role="status" className="mt-2 text-sm">No hay deportes disponibles.</p> : null}
+
         <AuthField
           id="request-official-email"
           name="officialEmail"
@@ -114,7 +140,7 @@ export default function SolicitarAccesoPage() {
           </div>
         ) : null}
 
-        <AuthSubmitButton submitting={saving} idleLabel="Enviar solicitud" busyLabel="Enviando…" />
+        <AuthSubmitButton submitting={saving || !sports || sports.length === 0} idleLabel="Enviar solicitud" busyLabel={saving ? "Enviando…" : "Enviar solicitud"} />
       </form>
     </AuthLayout>
   )

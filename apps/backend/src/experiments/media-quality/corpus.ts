@@ -4,6 +4,7 @@ import { join, relative } from "node:path"
 import { deflateSync } from "node:zlib"
 import sharp from "sharp"
 import { generateBenchmarkCorpus, padJpegToSize, pngCrc32 } from "../media-benchmark/corpus"
+import { generateHighEntropyAlphaPng } from "../media-benchmark/highEntropy"
 
 export type CorpusEntry = {
   id: string; filename: string; path: string; bytes: number; sha256: string; features: string[]
@@ -61,10 +62,7 @@ export async function generateQualityCorpus(directory: string, repository: strin
     await add(id, bytes, ["composition", "fine-detail", "colour", ...(format === "png" ? ["alpha"] : [])], { status: 202, format, width, height })
   }
   // 📚 Xorshift con semilla fija produce alta entropía real, sin padding: permite medir PNG detallados que se acercan al máximo por contenido.
-  const texture = Buffer.alloc(1600 * 1200 * 4)
-  let seed = 0x4c425141
-  for (let i = 0; i < texture.length; i++) { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; texture[i] = i % 4 === 3 ? 80 + (seed >>> 0) % 176 : seed & 255 }
-  await add("high-entropy-alpha", await sharp(texture, { raw: { width: 1600, height: 1200, channels: 4 } }).png().toBuffer(), ["high-entropy", "alpha", "no-padding"], { status: 202, format: "png", width: 1600, height: 1200 })
+  await add("high-entropy-alpha", await generateHighEntropyAlphaPng(), ["high-entropy", "alpha", "no-padding"], { status: 202, format: "png", width: 1600, height: 1200 })
   const sourceRelative = "apps/frontend/LockerBoard-marca/otros/hero/final/lockerboard-hero-mural-landscape-2560x1440.png"
   const ownArt = await readFile(join(repository, sourceRelative))
   await add("repository-dark-texture", await sharp(ownArt).jpeg({ quality: 97, chromaSubsampling: "4:4:4" }).toBuffer(), ["repository-art", "dark-texture", "photo-like", "shadow-detail"], { status: 202, format: "jpeg", width: 2560, height: 1440 }, { kind: "repository", source: sourceRelative, sourceSha256: sha256(ownArt), rights: "Arte existente aportado en el repositorio del usuario; uso autorizado por la tarea como fixture local. No se obtiene fotografía personal externa." })
@@ -82,7 +80,7 @@ export async function generateQualityCorpus(directory: string, repository: strin
     const bytes = await sharp({ create: { width, height, channels: 4, background: { r: 40, g: 80, b: 160, alpha: 0.5 } } }).png().toBuffer()
     await add(id, bytes, ["no-enlargement", "aspect-ratio"], { status: 202, format: "png", width, height })
   }
-  const maximum = await generateBenchmarkCorpus(join(directory, "boundary"))
+  const maximum = await generateBenchmarkCorpus(join(directory, "boundary"), false)
   for (const entry of maximum) await add(`boundary-${entry.name}`, await readFile(entry.path), ["24MP", "exact-10MB", `legal-padding:${entry.paddingBytes}`], { status: 202, format: entry.format, width: entry.width, height: entry.height })
   const base = await sharp(diagnosticScene(640, 480)).jpeg({ quality: 97 }).toBuffer()
   await add("too-many-bytes", padJpegToSize(base, 10_000_001).data, ["over-10MB-by-one"], { status: 413 })

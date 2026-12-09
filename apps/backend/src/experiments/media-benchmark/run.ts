@@ -10,6 +10,8 @@ import dotenv from "dotenv"
 import { dockerConfiguration, environmentSnapshot, measureDirectoryBytes, readWorkerMetrics, sampleDockerMetrics, type WorkerMetric } from "./metrics"
 import type { BenchmarkCorpusEntry } from "./corpus"
 import { completeWorkerLifecycle, type WorkerEvent } from "./analysis"
+import { parseSustainedMinutes, sustainedCorpusSelection } from "./sustained"
+import { classifyUploadError, drainPromises } from "./observability"
 
 type RecordValue = Record<string, any>
 const sleep = (ms: number) => new Promise<void>((done) => setTimeout(done, ms))
@@ -28,11 +30,12 @@ async function main(): Promise<void> {
   const { values } = parseArgs({ options: {
     "env-file": { type: "string", multiple: true }, database: { type: "string" }, bucket: { type: "string" },
     "allow-fixtures": { type: "boolean", default: false }, containers: { type: "string" },
-    output: { type: "string" }, batches: { type: "string", default: "4" },
+    output: { type: "string" }, batches: { type: "string", default: "4" }, "sustained-minutes": { type: "string" },
   } })
   assert(values.database && values.bucket && values["allow-fixtures"], "REQUIRE_DATABASE_BUCKET_AND_ALLOW_FIXTURES")
   const batches = Number(values.batches)
   assert(Number.isInteger(batches) && batches >= 3 && batches <= 20, "BATCHES_MUST_BE_3_TO_20")
+  const sustainedMinutes = parseSustainedMinutes(values["sustained-minutes"])
   for (const file of values["env-file"] ?? []) assert(!dotenv.config({ path: resolve(file), override: true, quiet: true }).error, "ENV_FILE_UNREADABLE")
   const runId = randomUUID()
   const output = resolve(values.output ?? join(".bench-results", `${new Date().toISOString().replace(/[:.]/g, "-")}-${runId}`))
@@ -46,7 +49,7 @@ async function main(): Promise<void> {
   const containers = values.containers?.split(",").filter(Boolean) ?? []
   assert(containers.every((name) => /^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name)), "INVALID_CONTAINER_NAME")
   const containerConfiguration = await dockerConfiguration(containers)
-  let phase = "setup", stopSampling = false, actor: ChildProcess | undefined, cleanup: RecordValue | undefined
+  let phase = "setup", stopSampling = false, healthSampling = true, actor: ChildProcess | undefined, cleanup: RecordValue | undefined
   let ready: RecordValue | undefined, fatal = "", actorClosed = false, actorExited = false
   let actorExitCode: number | null = null, activeResourceCounts: RecordValue | undefined
   const actorSamples: RecordValue[] = [], diskSamples: RecordValue[] = [], dockerSamples: RecordValue[] = []
@@ -54,6 +57,7 @@ async function main(): Promise<void> {
   const workerLatest = new Map<string, WorkerMetric>()
   const waiting = new Map<string, { resolve(value: RecordValue): void; reject(error: Error): void; timer: NodeJS.Timeout }>()
   const uploads: RecordValue[] = [], stages: RecordValue[] = [], idle: RecordValue[] = []
+  const pendingUploads = new Set<Promise<string>>()
   const loops: Promise<void>[] = []
   let corpus: BenchmarkCorpusEntry[] = [], sharpVersions: RecordValue = {}
   const startedAt = new Date().toISOString()
@@ -93,7 +97,7 @@ async function main(): Promise<void> {
     const generator = fork(join(__dirname, "corpusProcess.js"), [], { execArgv: [], stdio: ["ignore", "ignore", "ignore", "ipc"] })
     let generated: RecordValue | undefined
     generator.on("message", (value) => { generated = value as RecordValue })
-    generator.send({ directory: corpusRoot })
+    generator.send({ directory: corpusRoot, includeEntropy: sustainedMinutes > 0 })
     const generatorCode = await new Promise<number | null>((done) => generator.once("close", done))
     assert(generatorCode === 0 && generated?.entries, "CORPUS_GENERATION_FAILED")
     corpus = generated.entries; sharpVersions = generated.versions
@@ -140,27 +144,45 @@ async function main(): Promise<void> {
       while (!stopSampling) { const at = new Date().toISOString(), label = phase; const metrics = await sampleDockerMetrics(containers); dockerSamples.push({ at, finishedAt: new Date().toISOString(), phase: label, ...metrics }); await sleep(500) }
     })())
     loops.push((async () => {
-      while (!stopSampling) {
+      while (!stopSampling && healthSampling) {
         const at = new Date().toISOString(), label = phase, started = performance.now()
         try {
           const response = await fetch(`${session.baseUrl}/health`, { signal: AbortSignal.timeout(5000) })
           await response.arrayBuffer()
-          healthSamples.push({ at, phase: label, milliseconds: performance.now() - started, status: response.status })
-        } catch { healthSamples.push({ at, phase: label, milliseconds: performance.now() - started, status: 0 }) }
+          if (healthSampling) healthSamples.push({ at, phase: label, milliseconds: performance.now() - started, status: response.status })
+        } catch { if (healthSampling) healthSamples.push({ at, phase: label, milliseconds: performance.now() - started, status: 0 }) }
         await sleep(250)
       }
     })())
     const upload = async (index: number, formatIndex: number, expected = 202): Promise<string> => {
+      const requestId = randomUUID(), requestPhase = phase
       const form = new FormData()
       form.append("image", new Blob([new Uint8Array(contents[formatIndex])], { type: corpus[formatIndex].format === "jpeg" ? "image/jpeg" : "image/png" }), basename(corpus[formatIndex].path))
       const start = performance.now()
-      const response = await fetch(`${session.baseUrl}/equipos/${session.teamSlug}/logros/${session.achievementIds[index]}/imagen`, {
-        method: "POST", headers: { Cookie: session.cookie, Origin: "http://localhost:3000" }, body: form, signal: AbortSignal.timeout(40_000),
-      })
-      const body = await response.json() as RecordValue
-      uploads.push({ phase, status: response.status, milliseconds: performance.now() - start, corpus: corpus[formatIndex].name, jobId: body.job?.id })
+      let response: Response
+      try {
+        response = await fetch(`${session.baseUrl}/equipos/${session.teamSlug}/logros/${session.achievementIds[index]}/imagen`, {
+          method: "POST", headers: { Cookie: session.cookie, Origin: "http://localhost:3000" }, body: form, signal: AbortSignal.timeout(40_000),
+        })
+      } catch {
+        uploads.push({ requestId, phase: requestPhase, status: 0, milliseconds: performance.now() - start,
+          corpus: corpus[formatIndex].name, error: { category: "transport_failed" } })
+        throw new Error("UPLOAD_TRANSPORT_FAILED")
+      }
+      let body: RecordValue = {}
+      try { body = await response.json() as RecordValue } catch { /* El status sigue siendo evidencia aunque el body no sea JSON. */ }
+      const safeError = classifyUploadError(response.status, body)
+      uploads.push({ requestId, phase: requestPhase, status: response.status, milliseconds: performance.now() - start, corpus: corpus[formatIndex].name,
+        jobId: typeof body.job?.id === "string" && /^[0-9a-f-]{36}$/i.test(body.job.id) ? body.job.id : undefined, ...(safeError ? { error: safeError } : {}) })
       assert(response.status === expected, `UPLOAD_EXPECTED_${expected}_GOT_${response.status}`)
+      assert(typeof body.job?.id === "string" && /^[0-9a-f-]{36}$/i.test(body.job.id), "UPLOAD_JOB_ID_MISSING")
       return body.job?.id ?? "rejected"
+    }
+    const queueUpload = (index: number, formatIndex: number): Promise<string> => {
+      const pending = upload(index, formatIndex)
+      pendingUploads.add(pending)
+      void pending.then(() => pendingUploads.delete(pending), () => pendingUploads.delete(pending))
+      return pending
     }
     const complete = async (ids: string[]): Promise<RecordValue> => until((value) => {
       const jobs = value.jobs.filter((job: RecordValue) => ids.includes(job.id))
@@ -179,19 +201,19 @@ async function main(): Promise<void> {
     }
     phase = "baseline"; await sleep(3000)
     phase = "two_max"; let start = Date.now()
-    const first = await Promise.all([upload(0, 0), upload(1, 1)])
+    const first = await Promise.all([queueUpload(0, 0), queueUpload(1, 1)])
     await complete(first); stages.push({ name: phase, jobs: 2, durationMs: Date.now() - start })
     phase = "idle_two_max"; await settle(phase)
     for (const formatIndex of [0, 1]) {
       phase = formatIndex === 0 ? "two_jpeg" : "two_png"; start = Date.now()
-      const pair = await Promise.all([upload(0, formatIndex), upload(1, formatIndex)])
+      const pair = await Promise.all([queueUpload(0, formatIndex), queueUpload(1, formatIndex)])
       await complete(pair); stages.push({ name: phase, jobs: 2, durationMs: Date.now() - start })
       phase = `idle_${phase}`; await settle(phase)
     }
     phase = "queue_hold"; await command("hold", { enabled: true })
-    const held = await Promise.all([upload(0, 0), upload(1, 1)])
+    const held = await Promise.all([queueUpload(0, 0), queueUpload(1, 1)])
     await until((value) => value.jobs.filter((job: RecordValue) => ["PROCESSING", "PUBLISHING"].includes(job.status)).length === 2)
-    const queued = await Promise.all(Array.from({ length: 10 }, (_, i) => upload(i + 2, i % 2)))
+    const queued = await Promise.all(Array.from({ length: 10 }, (_, i) => queueUpload(i + 2, i % 2)))
     await until((value) => value.counts.ownWaiting === 10)
     // La admisión rechaza por cabeceras antes de consumir el archivo. No enviamos
     // 10 MB contra un socket que el servidor cierra deliberadamente: fetch puede
@@ -221,10 +243,23 @@ async function main(): Promise<void> {
     phase = "idle_queue"; await settle(phase)
     for (let batch = 1; batch <= batches; batch++) {
       phase = `batch_${batch}`; start = Date.now()
-      const ids = await Promise.all(Array.from({ length: 4 }, (_, i) => upload(i, i % 2)))
+      const ids = await Promise.all(Array.from({ length: 4 }, (_, i) => queueUpload(i, i % 2)))
       await complete(ids); stages.push({ name: phase, jobs: 4, durationMs: Date.now() - start })
       phase = `idle_batch_${batch}`; await settle(phase)
       console.log(`Tanda ${batch}/${batches} completada y temporales retirados.`)
+    }
+    if (sustainedMinutes) {
+      const deadline = Date.now() + sustainedMinutes * 60_000
+      let sustainedBatch = 0
+      while (Date.now() < deadline) {
+        sustainedBatch++
+        phase = `sustained_${sustainedBatch}`; start = Date.now()
+        // 📚 La tanda fija 0/1/2/0 recorre máximos JPEG, PNG y la receta de alta entropía.
+        const ids = await Promise.all(sustainedCorpusSelection.map((corpusIndex, i) => queueUpload(i, corpusIndex)))
+        await complete(ids); stages.push({ name: phase, jobs: ids.length, durationMs: Date.now() - start, sustained: true })
+        phase = `idle_${phase}`; await settle(phase)
+        console.log(`Tanda sostenida ${sustainedBatch} completada (${ids.length} trabajos).`)
+      }
     }
     phase = "read_verification"
     const image = await fetch(`${session.baseUrl}/equipos/${session.teamSlug}/logros/${session.achievementIds[0]}/imagen?size=320`, { headers: { Cookie: session.cookie } })
@@ -234,17 +269,27 @@ async function main(): Promise<void> {
   } catch (error) {
     fatal = error instanceof Error && /^[A-Z_0-9]+$/.test(error.message) ? error.message : "BENCHMARK_EXECUTION_FAILED"
   } finally {
+    try { await drainPromises(pendingUploads) } catch (error) {
+      fatal ||= error instanceof Error && /^[A-Z_0-9]+$/.test(error.message) ? error.message : "UPLOAD_DRAIN_FAILED"
+    }
+    // 📚 El snapshot terminal se toma con el actor todavía vivo, antes de que
+    // 📚 stop destruya fixtures y por tanto pueda ocultar jobs o referencias.
+    if (ready && !actorClosed) {
+      try { phase = "quiesce"; await command("hold", { enabled: false }); await snapshot() } catch { fatal ||= "FINAL_SNAPSHOT_FAILED" }
+    }
+    healthSampling = false
+    if (ready && !actorClosed) {
+      try {
+        phase = "cleanup"
+        const stopped = await command("stop", {}, 300_000)
+        cleanup = stopped.cleanup; activeResourceCounts = stopped.activeResourceCounts
+        if (stopped.terminalSnapshot) snapshots.push({ ...stopped.terminalSnapshot, phase: "terminal", putMetrics: stopped.putMetrics })
+      } catch { fatal ||= "ACTOR_CLEANUP_FAILED" }
+    }
     stopSampling = true
     const samplingResults = await Promise.allSettled(loops)
     if (samplingResults.some((result) => result.status === "rejected")) fatal ||= "SAMPLING_FAILED"
     for (const metric of await readWorkerMetrics(metricsRoot)) workerLatest.set(metric.attempt, metric)
-    if (ready && !actorClosed) {
-      try {
-        phase = "cleanup"
-        const stopped = await command("stop", {}, 75_000)
-        cleanup = stopped.cleanup; activeResourceCounts = stopped.activeResourceCounts
-      } catch { fatal ||= "ACTOR_CLEANUP_FAILED" }
-    }
     if (actor?.stdin?.writable && !actor.stdin.destroyed) actor.stdin.end()
     // El actor cierra su canal tras vaciar stdout; no desconectamos ambos extremos
     // a la vez. exit acredita muerte del proceso; close incluye también los pipes.
@@ -277,7 +322,9 @@ async function main(): Promise<void> {
     return { name, samples: samples.length, peakMemoryBytes: Math.max(0, ...samples.map((s) => s.memoryBytes)), peakCpuPercent: Math.max(0, ...samples.map((s) => s.cpuPercent)) }
   })
   const cleanupPassed = !!cleanup && !cleanup.errors.length && JSON.stringify(cleanup.before) === JSON.stringify(cleanup.after)
-  const expectedJobs = 18 + 4 * batches
+  // 📚 Un trabajo admitido sigue contando si falla en S3; no confundimos ese fallo
+  // con la ausencia de métricas Sharp de una tanda que no llegó a completarse.
+  const expectedJobs = uploads.filter((upload) => upload.status === 202).length
   const lifecycleComplete = completeWorkerLifecycle(workers, workerEvents as WorkerEvent[], expectedJobs)
   const seaweedContainers = containerSummary.filter((container) => /seaweed/i.test(container.name)
     || /seaweed/i.test(containerConfiguration.find((config) => config.name === container.name)?.image ?? ""))
@@ -298,7 +345,8 @@ async function main(): Promise<void> {
     initialFreeDiskMargin: fs.bavail * fs.bsize >= 2 * 1024 * MiB,
     dockerMetricsAvailable: !containers.length || dockerSamples.every((sample) => sample.available),
     dockerConfigurationAvailable: containerConfiguration.every((config) => !config.errorCode),
-    seaweedMemoryBudget: seaweedContainers.length > 0 && seaweedContainers.every((c) => c.samples > 0 && c.peakMemoryBytes <= 256 * MiB),
+    // 📚 Provisión CT112 aprobada tras la carga medida; no configura una cuota Docker.
+    seaweedMemoryBudget: seaweedContainers.length > 0 && seaweedContainers.every((c) => c.samples > 0 && c.peakMemoryBytes <= 512 * MiB),
     actorExitClean: actorExited && actorClosed && actorExitCode === 0,
   }
   if (!cleanupPassed) fatal ||= "CLEANUP_NOT_PROVEN"
@@ -307,9 +355,9 @@ async function main(): Promise<void> {
     passed: !fatal && Object.values(checks).every(Boolean), checks,
     environment: { ...environment, initialTemporaryFsFreeBytes: fs.bavail * fs.bsize, sharpVersions, containerConfiguration, compiledMediaSha256: sourceHash.digest("hex"),
       packageLockSha256: createHash("sha256").update(await readFile(join(__dirname, "../../../package-lock.json"))).digest("hex") },
-    methodology: { sampleIntervalMs: 100, healthIntervalMs: 250, dockerTimeoutMs: 3000, batches, jobsPerBatch: 4,
+    methodology: { sampleIntervalMs: 100, healthIntervalMs: 250, dockerTimeoutMs: 3000, batches, jobsPerBatch: 4, sustainedMinutes, seaweedMemoryBudgetBytes: 512 * MiB,
       gate: "Solo queue_hold bloquea antes de fork; queue_work mide procesamiento real. No se modifican límites productivos.",
-      limitations: ["Corpus sintético con padding: frontera de bytes/píxeles, no peor entropía posible.", "RSS combinado muestreado; high-water por proceso con solapamiento es cota superior, no pico simultáneo exacto.", "Docker stats es memoria de contenedor, no RSS, con menor frecuencia; disco temporal lógico no es disco físico S3.", "Sin frontend ni carga funcional mixta; salud verifica HTTP/DB, no experiencia completa.", "Tandas cortas sin GC forzado: retención del allocator no demuestra fuga ni su ausencia."] },
+      limitations: ["Corpus sintético con padding y una receta high-entropy-alpha determinista: no representa toda entropía posible.", "RSS combinado muestreado; high-water por proceso con solapamiento es cota superior, no pico simultáneo exacto.", "Docker stats es memoria de contenedor, no RSS, con menor frecuencia; disco temporal lógico no es disco físico S3.", "Sin frontend ni carga funcional mixta; salud verifica HTTP/DB, no experiencia completa.", "Sin GC forzado: la retención del allocator no demuestra fuga ni su ausencia."] },
     corpus: corpus.map(({ path: _path, ...entry }) => entry),
     stages: stages.map((stage) => {
       const samples = actorSamples.filter((sample) => sample.phase === stage.name)

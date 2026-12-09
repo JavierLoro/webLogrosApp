@@ -17,20 +17,44 @@ model User {
   //    nuevo y la edición de perfil sí los exigen en el borde HTTP.
   firstName          String?
   lastName           String?
+  globalAlias        String?
+  firstSurname       String?
+  secondSurname      String?
   // 📚 Guardamos el HASH de bcrypt, nunca la contraseña en claro (ver routes/auth.ts).
   password           String
   logrosGanados      UserLogro[]
   memberships        TeamMembership[]
+  ownedTeams         Team[] @relation("TeamOwner")
   invitationsCreated TeamInvitation[] @relation("InvitationCreator")
   // 📚 SUPER_ADMIN es un permiso global: vive en User porque no depende de la
   //    membresía ni del rol contextual que esta persona tenga dentro de cada equipo.
   isSuperAdmin       Boolean          @default(false)
+  // 📚 Campos opcionales para dejar pendientes las cuentas anteriores sin inventar una declaración.
+  ageDeclaredAt      DateTime?
+  agePolicyVersion   String?
   teamRequests       TeamRequest[]
   solicitudesLogro   SolicitudLogro[]
   propuestasLogro    PropuestaLogro[]
   achievementProgress AchievementProgress[]
   borradores         AchievementDraft[]
   mediaJobs          MediaJob[]
+  globalMediaAssets MediaAsset[] @relation("GlobalMediaOwner")
+  avatarAssetId String? @db.Uuid
+  avatarAsset MediaAsset? @relation("UserAvatar", fields: [id, avatarAssetId], references: [globalOwnerId, id], onDelete: Restrict, onUpdate: Restrict)
+  authoredAchievements Logro[] @relation("AchievementAuthor")
+  communityVotes CommunityVote[]
+  communityReports CommunityReport[]
+  achievementRoutes AchievementRoute[]
+  achievementEvents AchievementEvent[] @relation("AchievementEventActor")
+  communityReviews CommunityReview[]
+  communityContentBlocks CommunityContentBlock[]
+  communityProposals CommunityProposal[] @relation("CommunityProposalAuthor")
+  communityProposalReviews CommunityProposal[] @relation("CommunityProposalReviewer")
+  statisticValues TeamStatisticValue[]
+
+  statisticUpdates TeamStatisticValue[] @relation("StatisticUpdatedBy")
+
+  @@unique([id, avatarAssetId])
 }
 
 // 📚 Team = el "tenant" (inquilino) de la multi-tenancy. Todo cuelga de un equipo.
@@ -41,6 +65,13 @@ model Team {
   //    cuántos equipos hay (/equipos/1 revelaría el orden de creación).
   slug        String           @unique
   nombre      String
+  // 📚 La referencia opcional conserva equipos antiguos sin atribuirles un deporte ficticio.
+  deporteId   String?
+  deporte     CommunitySport? @relation(fields: [deporteId], references: [id], onDelete: Restrict)
+  ownerUserId Int?
+  // 📚 Restrict impide borrar una cuenta propietaria y dejar silenciosamente el equipo sin titular.
+  owner       User? @relation("TeamOwner", fields: [ownerUserId], references: [id], onDelete: Restrict)
+  identityDisplayMode TeamIdentityDisplayMode @default(ALIAS)
   // 📚 Lado "uno" de la relación 1:N. VIRTUAL (no es columna): permite team.logros para traer
   //    todos los logros del equipo. El [] indica "muchos".
   logros      Logro[]
@@ -48,9 +79,25 @@ model Team {
   invitations TeamInvitation[]
   propuestas  PropuestaLogro[]
   seasons     Season[]
+  statistics  TeamStatistic[]
+  statisticValues TeamStatisticValue[]
+  achievementStatisticLinks AchievementStatisticLink[]
   mediaJobs   MediaJob[]
   mediaAssets MediaAsset[]
+  // 📚 La FK compuesta impide asociar al equipo un asset de otro tenant.
+  logoAssetId String? @db.Uuid
+  logoAsset MediaAsset? @relation("TeamLogo", fields: [id, logoAssetId], references: [teamId, id], onDelete: Restrict, onUpdate: Restrict)
   borradores AchievementDraft[]
+  communityAdoptions CommunityAdoption[]
+  communityProposals CommunityProposal[]
+
+  @@unique([id, logoAssetId])
+  @@index([ownerUserId])
+}
+
+enum TeamIdentityDisplayMode {
+  ALIAS
+  NAMES
 }
 
 enum SeasonStatus {
@@ -69,12 +116,18 @@ model Season {
   endsAt    DateTime
   status    SeasonStatus     @default(PLANNED)
   createdAt DateTime         @default(now())
+  // 📚 Antes de retirar una ficha, congelamos el ranking cerrado completo para conservar también los puestos de los demás.
+  rankingSnapshot Json?
   team      Team             @relation(fields: [teamId], references: [id], onDelete: Cascade)
   awards    UserLogro[]
   requests  SolicitudLogro[]
   progress  AchievementProgress[]
+  achievementRoutes AchievementRoute[]
+  revisions SeasonRankingRevision[]
+  statisticValues TeamStatisticValue[]
 
   @@unique([teamId, name])
+  @@unique([teamId, id])
   @@index([teamId, status])
 }
 
@@ -95,6 +148,7 @@ enum SolicitudLogroStatus {
   PENDING
   ACCEPTED
   REJECTED
+  CANCELED
 }
 
 // 📚 La solicitud pertenece a un User autenticado; así, al aceptarla, una transacción
@@ -103,6 +157,8 @@ model TeamRequest {
   id            Int               @id @default(autoincrement())
   userId        Int
   teamName      String
+  deporteId     String?
+  deporte       CommunitySport? @relation(fields: [deporteId], references: [id], onDelete: Restrict)
   // 📚 El correo oficial aporta una señal para la revisión manual; guardarlo no demuestra
   //    por sí solo que el solicitante controle ese buzón.
   officialEmail String
@@ -117,26 +173,92 @@ model TeamRequest {
   @@index([status, createdAt])
 }
 
+// 📚 Los identificadores estables permiten compartir opciones sin depender del texto visible.
+model CommunitySport {
+  id       String @id
+  nombre   String @unique
+  teams    Team[]
+  requests TeamRequest[]
+  versions CommunityVersionSport[]
+}
+
+model CommunityCategory {
+  id     String @id
+  nombre String @unique
+  versions CommunityVersionCategory[]
+}
+
 // 📚 La membresía convierte la relación User↔Team en N:N: el rol vive aquí porque puede
 //    cambiar según el equipo y la clave compuesta evita duplicar una pertenencia.
 model TeamMembership {
   id          Int      @id @default(autoincrement())
+  // 📚 Archivar retira acceso sin destruir la ficha, su alias ni sus referencias.
+  archivedAt  DateTime? @db.Timestamp(3)
+  // 📚 La baja explícita conserva una instantánea histórica y deja la fila fuera de cualquier autorización.
+  avatarAssetId String? @db.Uuid
+  avatarAsset MediaAsset? @relation("MemberAvatar", fields: [teamId, avatarAssetId], references: [teamId, id], onDelete: Restrict, onUpdate: Restrict)
   userId      Int
   teamId      Int
   role        TeamRole @default(PLAYER)
   // 📚 El alias pertenece a la relación persona-equipo: una misma cuenta puede mostrarse
   //    de forma distinta en cada tenant sin duplicar su identidad global.
   displayName String?
+  showSecondSurname Boolean @default(false)
   joinedAt    DateTime @default(now())
   user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
   team        Team     @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  statisticValues TeamStatisticValue[]
 
+  participation TeamParticipation?
+  notifications PlayerNotification[]
   @@unique([userId, teamId])
+  @@unique([teamId, userId, id])
+  @@unique([teamId, avatarAssetId])
   @@index([teamId])
 }
 
 // 📚 Guardamos el hash del código y no el token en claro: si alguien lee la BD no puede
 //    reutilizar directamente una invitación activa. expiresAt/revokedAt permiten gobernar su ciclo de vida.
+// 📚 Un estado por membresía conserva constancia sin registrar cada visita; eliminar/reingresar empieza otra ficha.
+model TeamParticipation {
+  membershipId Int @id
+  lastWeek Int
+  current Int
+  best Int
+  startedAt DateTime @default(now())
+  membership TeamMembership @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+}
+
+enum PlayerNotificationKind {
+  ACHIEVEMENT_GRANTED
+  ACHIEVEMENT_REVOKED
+  POINTS_CORRECTED
+  CLAIM_ACCEPTED
+  CLAIM_REJECTED
+  PROPOSAL_ACCEPTED
+  PROPOSAL_REJECTED
+  COMMUNITY_APPROVED
+  COMMUNITY_REJECTED
+  ADMIN_CLAIM_CREATED
+  ADMIN_PROPOSAL_CREATED
+  ADMIN_COMMUNITY_CREATED
+  ADMIN_COPY_NOTICE
+}
+
+// 📚 Guardar referencias evita copiar contenido secreto/moderado; eliminar una ficha elimina sus avisos.
+model PlayerNotification {
+  id Int @id @default(autoincrement())
+  membershipId Int
+  kind PlayerNotificationKind
+  sourceId Int
+  createdAt DateTime @default(now())
+  readAt DateTime?
+  membership TeamMembership @relation(fields: [membershipId], references: [id], onDelete: Cascade)
+  @@unique([membershipId, kind, sourceId])
+  @@index([membershipId, id])
+  @@index([membershipId, readAt])
+}
+
 model TeamInvitation {
   id              Int       @id @default(autoincrement())
   teamId          Int
@@ -177,6 +299,22 @@ model Logro {
   kind        AchievementKind  @default(STANDARD)
   isSecret    Boolean          @default(false)
   targetValue Int?
+  retiredAt DateTime?
+  // 📚 Una autoría desconocida permanece anónima; no se deduce del administrador actual.
+  authorUserId Int?
+  author User? @relation("AchievementAuthor", fields: [authorUserId], references: [id], onDelete: SetNull)
+  sharedImageAssetId String? @db.Uuid
+  sharedImageAsset MediaAsset? @relation("SharedAchievementImage", fields: [sharedImageAssetId], references: [id], onDelete: Restrict)
+  // 📚 La versión fija la procedencia incluso si después se reemplaza la imagen local.
+  originVersionId Int?
+  originVersion CommunityVersion? @relation("AchievementOrigin", fields: [originVersionId], references: [id], onDelete: Restrict)
+  levels AchievementLevel[]
+  routes AchievementRoute[]
+  achievementStatisticLinks AchievementStatisticLink[]
+  publication CommunityPublication?
+  adoptionCopies CommunityAdoptionCopy[]
+  communityProposals CommunityProposal[] @relation("CommunityProposalSource")
+  communityProposalResults CommunityProposal[] @relation("CommunityProposalResult")
   // 📚 teamId = la CLAVE FORÁNEA real (columna en la BD). Sin ? → OBLIGATORIA: no hay logros
   //    huérfanos, todo logro pertenece a un equipo (regla de la multi-tenancy).
   teamId      Int
@@ -192,6 +330,7 @@ model Logro {
   imageAsset   MediaAsset?       @relation(fields: [teamId, imageAssetId], references: [teamId, id], onDelete: Restrict)
 
   @@unique([teamId, imageAssetId])
+  @@unique([teamId, id])
 }
 
 enum AchievementScope {
@@ -202,6 +341,361 @@ enum AchievementScope {
 enum AchievementKind {
   STANDARD
   PROGRESSIVE
+  LEVELLED
+}
+
+enum AchievementLevelName {
+  BRONZE
+  SILVER
+  GOLD
+  PLATINUM
+}
+
+// 📚 Cada meta pertenece a la definición, no a los eventos reales ya concedidos.
+model AchievementLevel {
+  logroId Int
+  level AchievementLevelName
+  targetValue Int
+  totalPoints Int
+  logro Logro @relation(fields: [logroId], references: [id], onDelete: Restrict)
+  @@id([logroId, level])
+}
+
+enum StatisticAchievementMode {
+  THRESHOLD
+  MAXIMUM
+}
+
+// 📚 La definición pertenece al equipo: una misma métrica se reutiliza en todas sus temporadas.
+model TeamStatistic {
+  id Int @id @default(autoincrement())
+  teamId Int
+  name String
+  unit String?
+  sortOrder Int @default(0)
+  archivedAt DateTime?
+  createdAt DateTime @default(now())
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  values TeamStatisticValue[]
+  achievementLinks AchievementStatisticLink[]
+  @@unique([teamId, id])
+  @@unique([teamId, name])
+  @@index([teamId, archivedAt, sortOrder])
+}
+
+// 📚 El valor es un total de la temporada, no un delta: editarlo no duplica puntos al reintentar.
+model TeamStatisticValue {
+  id Int @id @default(autoincrement())
+  teamId Int
+  statisticId Int
+  userId Int
+  membershipId Int?
+  seasonId Int
+  value Decimal @db.Decimal(20, 4)
+  previousValue Decimal? @db.Decimal(20, 4)
+  updatedAt DateTime @updatedAt
+  updatedById Int
+  version Int @default(1)
+  statistic TeamStatistic @relation(fields: [statisticId], references: [id], onDelete: Cascade)
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  membership TeamMembership? @relation(fields: [membershipId], references: [id], onDelete: SetNull)
+  season Season @relation(fields: [seasonId], references: [id], onDelete: Restrict)
+  updatedBy User @relation("StatisticUpdatedBy", fields: [updatedById], references: [id], onDelete: Restrict)
+  @@unique([statisticId, userId, seasonId, membershipId])
+  @@unique([teamId, id])
+  @@index([userId, seasonId])
+  @@index([statisticId, seasonId, value])
+  @@index([membershipId, statisticId, seasonId])
+}
+
+// 📚 El vínculo opt-in evita alterar logros existentes: solo estas definiciones reciben automatización.
+model AchievementStatisticLink {
+  id Int @id @default(autoincrement())
+  teamId Int
+  logroId Int
+  statisticId Int
+  mode StatisticAchievementMode
+  threshold Decimal? @db.Decimal(20, 4)
+  createdAt DateTime @default(now())
+  logro Logro @relation(fields: [logroId], references: [id], onDelete: Cascade)
+  statistic TeamStatistic @relation(fields: [statisticId], references: [id], onDelete: Cascade)
+  team Team @relation(fields: [teamId], references: [id], onDelete: Cascade)
+  @@unique([logroId])
+  @@unique([teamId, id])
+  @@index([statisticId, mode])
+}
+
+// 📚 Una generación separada impide mezclar crédito de temporadas o traslados anteriores.
+model AchievementRoute {
+  id Int @id @default(autoincrement())
+  logroId Int
+  userId Int
+  seasonId Int?
+  scope AchievementScope
+  generation Int
+  version Int @default(0)
+  currentValue Int @default(0)
+  sourceRouteId Int?
+  createdAt DateTime @default(now())
+  endedAt DateTime?
+  logro Logro @relation(fields: [logroId], references: [id], onDelete: Restrict)
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+  season Season? @relation(fields: [seasonId], references: [id], onDelete: Restrict)
+  sourceRoute AchievementRoute? @relation("RouteTransfer", fields: [sourceRouteId], references: [id], onDelete: Restrict)
+  transfers AchievementRoute[] @relation("RouteTransfer")
+  events AchievementEvent[]
+  legacyAwards UserLogro[]
+  @@unique([logroId, userId, generation])
+}
+
+enum AchievementEventAction {
+  GRANT
+  REVOKE
+  CORRECT_POINTS
+  CORRECT_PROGRESS
+}
+
+// 📚 Los deltas firmados permiten auditar correcciones sin reescribir la concesión original.
+model AchievementEvent {
+  id Int @id @default(autoincrement())
+  routeId Int
+  actorId Int
+  action AchievementEventAction
+  level AchievementLevelName?
+  pointsDelta Int @default(0)
+  beforeValue Int?
+  afterValue Int?
+  reason String?
+  // 📚 La clave de reintento evita contabilizar dos veces una misma operación confirmada.
+  operationKey String @unique
+  requestFingerprint String?
+  createdAt DateTime @default(now())
+  route AchievementRoute @relation(fields: [routeId], references: [id], onDelete: Restrict)
+  actor User @relation("AchievementEventActor", fields: [actorId], references: [id], onDelete: Restrict)
+  @@index([routeId, createdAt])
+}
+
+// 📚 La revisión conserva el resultado anterior y publica una clasificación completa nueva.
+model SeasonRankingRevision {
+  id Int @id @default(autoincrement())
+  seasonId Int
+  revision Int
+  snapshot Json
+  createdAt DateTime @default(now())
+  season Season @relation(fields: [seasonId], references: [id], onDelete: Restrict)
+  @@unique([seasonId, revision])
+}
+
+enum CommunityPublicationStatus {
+  PUBLISHED
+  WITHDRAWN
+  MODERATED
+  REHABILITATION_PENDING
+}
+
+model CommunityPublication {
+  id Int @id @default(autoincrement())
+  logroId Int @unique
+  status CommunityPublicationStatus @default(PUBLISHED)
+  createdAt DateTime @default(now())
+  signatureOptIn Boolean @default(false)
+  variationOfVersionId Int?
+  variationOfVersion CommunityVersion? @relation("CommunityVariation", fields: [variationOfVersionId], references: [id], onDelete: Restrict)
+  logro Logro @relation(fields: [logroId], references: [id], onDelete: Restrict)
+  versions CommunityVersion[]
+  adoptions CommunityAdoption[]
+  votes CommunityVote[]
+  reports CommunityReport[]
+  reviews CommunityReview[]
+  proposalResults CommunityProposal[]
+}
+
+// 📚 La versión es una fotografía independiente; la edición del equipo no la modifica.
+model CommunityVersion {
+  id Int @id @default(autoincrement())
+  publicationId Int
+  version Int
+  definition Json
+  imageAssetId String @db.Uuid
+  isGeneral Boolean @default(false)
+  createdAt DateTime @default(now())
+  publication CommunityPublication @relation(fields: [publicationId], references: [id], onDelete: Restrict)
+  imageAsset MediaAsset @relation(fields: [imageAssetId], references: [id], onDelete: Restrict)
+  sports CommunityVersionSport[]
+  categories CommunityVersionCategory[]
+  copies CommunityAdoptionCopy[]
+  variations CommunityPublication[] @relation("CommunityVariation")
+  contentBlocks CommunityContentBlock[]
+  proposals CommunityProposal[]
+  originAchievements Logro[] @relation("AchievementOrigin")
+  originDrafts AchievementDraft[] @relation("DraftOrigin")
+  originProposals PropuestaLogro[] @relation("ProposalOrigin")
+  @@unique([publicationId, version])
+}
+
+model CommunityVersionSport {
+  versionId Int
+  sportId String
+  version CommunityVersion @relation(fields: [versionId], references: [id], onDelete: Restrict)
+  sport CommunitySport @relation(fields: [sportId], references: [id], onDelete: Restrict)
+  @@id([versionId, sportId])
+}
+
+model CommunityVersionCategory {
+  versionId Int
+  categoryId String
+  version CommunityVersion @relation(fields: [versionId], references: [id], onDelete: Restrict)
+  category CommunityCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  @@id([versionId, categoryId])
+}
+
+// 📚 La primera adopción se conserva al retirar y volver a incorporar una copia.
+model CommunityAdoption {
+  id Int @id @default(autoincrement())
+  publicationId Int
+  teamId Int
+  firstAdoptedAt DateTime @default(now())
+  publication CommunityPublication @relation(fields: [publicationId], references: [id], onDelete: Restrict)
+  team Team @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  copies CommunityAdoptionCopy[]
+  @@unique([publicationId, teamId])
+}
+
+model CommunityAdoptionCopy {
+  id Int @id @default(autoincrement())
+  adoptionId Int
+  versionId Int
+  logroId Int @unique
+  createdAt DateTime @default(now())
+  retiredAt DateTime?
+  adoption CommunityAdoption @relation(fields: [adoptionId], references: [id], onDelete: Restrict)
+  version CommunityVersion @relation(fields: [versionId], references: [id], onDelete: Restrict)
+  logro Logro @relation(fields: [logroId], references: [id], onDelete: Restrict)
+  notices CommunityCopyNotice[]
+}
+
+model CommunityVote {
+  publicationId Int
+  userId Int
+  active Boolean @default(true)
+  firstVotedAt DateTime @default(now())
+  publication CommunityPublication @relation(fields: [publicationId], references: [id], onDelete: Restrict)
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+  @@id([publicationId, userId])
+}
+
+enum CommunityReportStatus {
+  PENDING
+  DISMISSED
+  WITHDRAWN
+}
+
+model CommunityReport {
+  id Int @id @default(autoincrement())
+  publicationId Int
+  userId Int
+  reason String
+  comment String?
+  status CommunityReportStatus @default(PENDING)
+  createdAt DateTime @default(now())
+  reviewedAt DateTime?
+  publication CommunityPublication @relation(fields: [publicationId], references: [id], onDelete: Restrict)
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+}
+
+enum CommunityReviewAction {
+  WITHDRAW
+  REHABILITATION_REQUEST
+  REHABILITATE
+  REJECT_REHABILITATION
+}
+
+model CommunityReview {
+  id Int @id @default(autoincrement())
+  publicationId Int
+  actorId Int
+  action CommunityReviewAction
+  reason String?
+  createdAt DateTime @default(now())
+  publication CommunityPublication @relation(fields: [publicationId], references: [id], onDelete: Restrict)
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+}
+
+enum CommunityContentField {
+  NOMBRE
+  DESCRIPCION
+  CRITERIOS
+  IMAGEN
+}
+
+// 📚 El bloqueo identifica contenido concreto y permanece aunque cambie el estado de la publicación.
+model CommunityContentBlock {
+  id Int @id @default(autoincrement())
+  versionId Int
+  field CommunityContentField
+  contentHash String?
+  assetId String? @db.Uuid
+  actorId Int
+  createdAt DateTime @default(now())
+  version CommunityVersion @relation(fields: [versionId], references: [id], onDelete: Restrict)
+  asset MediaAsset? @relation(fields: [assetId], references: [id], onDelete: Restrict)
+  actor User @relation(fields: [actorId], references: [id], onDelete: Restrict)
+  @@index([versionId, field])
+  @@index([assetId])
+}
+
+// 📚 El aviso señala la copia afectada y el elemento heredado sin borrar resultados deportivos.
+model CommunityCopyNotice {
+  id Int @id @default(autoincrement())
+  copyId Int
+  affectedFields Json
+  createdAt DateTime @default(now())
+  acknowledgedAt DateTime?
+  copy CommunityAdoptionCopy @relation(fields: [copyId], references: [id], onDelete: Restrict)
+}
+
+enum CommunityProposalKind {
+  PUBLISH
+  ADOPT
+}
+
+enum CommunityProposalStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELED
+}
+
+// 📚 La versión o fotografía propuesta queda fijada hasta la decisión del administrador.
+model CommunityProposal {
+  id Int @id @default(autoincrement())
+  teamId Int
+  proposerId Int
+  kind CommunityProposalKind
+  status CommunityProposalStatus @default(PENDING)
+  logroId Int?
+  versionId Int?
+  definition Json?
+  classification Json?
+  imageAssetId String? @db.Uuid
+  expectedPublicationVersion Int?
+  resultPublicationId Int?
+  resultLogroId Int?
+  createdAt DateTime @default(now())
+  reviewedAt DateTime?
+  reviewerId Int?
+  team Team @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  proposer User @relation("CommunityProposalAuthor", fields: [proposerId], references: [id], onDelete: Restrict)
+  reviewer User? @relation("CommunityProposalReviewer", fields: [reviewerId], references: [id], onDelete: Restrict)
+  logro Logro? @relation("CommunityProposalSource", fields: [logroId], references: [id], onDelete: Restrict)
+  version CommunityVersion? @relation(fields: [versionId], references: [id], onDelete: Restrict)
+  imageAsset MediaAsset? @relation(fields: [imageAssetId], references: [id], onDelete: Restrict)
+  resultPublication CommunityPublication? @relation(fields: [resultPublicationId], references: [id], onDelete: Restrict)
+  resultLogro Logro? @relation("CommunityProposalResult", fields: [resultLogroId], references: [id], onDelete: Restrict)
+  @@index([teamId, status])
+  @@index([proposerId])
+  @@index([imageAssetId])
 }
 
 // 📚 El contador pertenece al jugador y al periodo, nunca a la definición ni a la concesión.
@@ -226,6 +720,7 @@ enum PropuestaLogroStatus {
   PENDING
   ACCEPTED
   REJECTED
+  CANCELED
 }
 
 // 📚 Proponer no es obtener: este registro enlaza catálogo solo tras aprobación y nunca UserLogro.
@@ -233,6 +728,8 @@ model PropuestaLogro {
   id              Int                  @id @default(autoincrement())
   teamId          Int
   userId          Int
+  // 📚 El alias histórico evita enlazar una resolución anterior con la identidad de una reincorporación.
+  authorAlias     String?
   nombre          String
   descripcion     String
   criterios       String[]
@@ -247,6 +744,8 @@ model PropuestaLogro {
 
   imageAssetId String? @db.Uuid
   imageAsset MediaAsset? @relation(fields: [teamId, imageAssetId], references: [teamId, id], onDelete: Restrict, map: "PropuestaLogro_imageAsset_fkey")
+  originVersionId Int?
+  originVersion CommunityVersion? @relation("ProposalOrigin", fields: [originVersionId], references: [id], onDelete: Restrict)
   // 📚 Solo la migración marca pendientes antiguas; las propuestas nuevas no admiten subsanación.
   imageRepairAllowed Boolean @default(false)
 
@@ -261,6 +760,7 @@ model PropuestaLogro {
 model SolicitudLogro {
   id              Int                  @id @default(autoincrement())
   userId          Int
+  authorAlias     String?
   logroId         Int
   seasonId        Int?
   status          SolicitudLogroStatus @default(PENDING)
@@ -285,6 +785,14 @@ model UserLogro {
   logroId  Int
   seasonId Int?
   fecha    DateTime @default(now())
+  // 📚 Retirar la generación conserva la concesión auditable y permite obtenerla de nuevo tras un alta nueva.
+  retiredAt DateTime? @db.Timestamp(3)
+  // 📚 El valor original no sigue cambios posteriores del catálogo.
+  awardedPoints Int @default(0)
+  // 📚 El marcador de niveles no equivale a una concesión estándar previa, incluso si ambas valen cero.
+  isLevelMarker Boolean @default(false)
+  routeId Int?
+  route AchievementRoute? @relation(fields: [routeId], references: [id], onDelete: Restrict)
   user     User     @relation(fields: [userId], references: [id])
   logro    Logro    @relation(fields: [logroId], references: [id])
   season   Season?  @relation(fields: [seasonId], references: [id], onDelete: Restrict)
@@ -433,19 +941,30 @@ enum MediaAssetCleanupStatus {
 model MediaAsset {
   id          String          @id @default(uuid()) @db.Uuid
   jobId       String          @unique @db.Uuid
-  teamId      Int
+  // 📚 Un asset pertenece a un equipo O a una cuenta global; el CHECK SQL impide mezclar ámbitos.
+  teamId      Int?
+  globalOwnerId Int?
   state       MediaAssetState @default(STAGING)
   variants    Json
   createdAt   DateTime        @default(now())
   job         MediaJob        @relation(fields: [jobId], references: [id], onDelete: Restrict)
-  team        Team            @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  team        Team?           @relation(fields: [teamId], references: [id], onDelete: Restrict)
+  globalOwner User? @relation("GlobalMediaOwner", fields: [globalOwnerId], references: [id], onDelete: Restrict)
+  avatarUser User? @relation("UserAvatar")
+  avatarMember TeamMembership? @relation("MemberAvatar")
   achievement Logro?
+  sharedAchievements Logro[] @relation("SharedAchievementImage")
+  communityVersions CommunityVersion[]
+  communityContentBlocks CommunityContentBlock[]
+  communityProposals CommunityProposal[]
   draft AchievementDraft?
   proposal PropuestaLogro?
+  logoTeam Team? @relation("TeamLogo")
   cleanup     MediaAssetCleanup?
 
   // 📚 Esta clave única permite que Logro valide el tenant y el asset en la misma FK.
   @@unique([teamId, id])
+  @@unique([globalOwnerId, id])
   @@index([teamId, state])
 }
 
@@ -494,6 +1013,8 @@ model AchievementDraft {
   user User @relation(fields: [userId], references: [id], onDelete: Restrict)
   team Team @relation(fields: [teamId], references: [id], onDelete: Restrict)
   imageAsset MediaAsset? @relation(fields: [teamId, imageAssetId], references: [teamId, id], onDelete: Restrict, map: "AchievementDraft_imageAsset_fkey")
+  originVersionId Int?
+  originVersion CommunityVersion? @relation("DraftOrigin", fields: [originVersionId], references: [id], onDelete: Restrict)
 
   @@unique([teamId, imageAssetId])
   @@index([userId, status])

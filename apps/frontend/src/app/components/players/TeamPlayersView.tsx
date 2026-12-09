@@ -1,6 +1,8 @@
 "use client"
 
 import { useMemo, useState } from "react"
+import Link from "next/link"
+import { useParams } from "next/navigation"
 import { PlayerAvatar } from "@/app/components/team/PlayerAvatar"
 import { TeamSurface } from "@/app/components/team/TeamPrimitives"
 import MaterialIcon, { type MaterialIconName } from "@/app/components/ui/icons/MaterialIcon"
@@ -90,13 +92,13 @@ function PlayersSummary({ totals }: { totals: { members: number; players: number
       {items.map((item, index) => (
         <div
           key={item.label}
-          className={`flex min-h-20 min-w-0 items-center gap-3 border-[var(--team-line)] px-3 py-3 sm:px-4 ${index < 2 ? "border-b" : ""} ${index % 2 === 0 ? "border-r" : ""} sm:border-b-0 sm:border-r sm:last:border-r-0`}
+          className={`flex min-h-20 min-w-0 items-center gap-1.5 border-[var(--team-line)] px-2 py-3 min-[375px]:gap-3 min-[375px]:px-3 sm:px-4 ${index < 2 ? "border-b" : ""} ${index % 2 === 0 ? "border-r" : ""} sm:border-b-0 sm:border-r sm:last:border-r-0`}
         >
-          <span className="grid size-9 shrink-0 place-items-center rounded-[var(--lb-radius-control)] bg-[var(--team-surface-low)] text-[var(--team-primary)]" aria-hidden="true">
+          <span className="grid size-7 shrink-0 place-items-center rounded-[var(--lb-radius-control)] bg-[var(--team-surface-low)] text-[var(--team-primary)] min-[375px]:size-9" aria-hidden="true">
             <MaterialIcon name={item.icon} className="size-4.5" />
           </span>
           <div className="min-w-0">
-            <dt className="truncate text-[0.6875rem] leading-4 text-[var(--team-muted)]">{item.label}</dt>
+            <dt className="text-[0.6875rem] leading-4 text-[var(--team-muted)]">{item.label}</dt>
             <dd className="mt-0.5 font-[var(--lb-font-data)] text-[length:var(--lb-text-kpi)] font-semibold leading-[var(--lb-leading-kpi)] tabular-nums text-[var(--team-text)]">
               {numberFormatter.format(item.value)}
             </dd>
@@ -110,15 +112,17 @@ function PlayersSummary({ totals }: { totals: { members: number; players: number
 function OwnPlayerPanel({ player }: { player: DashboardPlayer | null }) {
   return (
     <TeamSurface className="min-w-0 overflow-hidden !p-0" aria-labelledby="own-player-title">
-      <div className="relative flex aspect-[2/1] min-h-[18rem] min-w-0 flex-col overflow-hidden p-4 sm:min-h-[16rem] xl:min-h-0">
-        <div className="lb-achievement-media absolute inset-0 h-full w-full rounded-none border-0" aria-hidden="true" />
+      <div className="relative flex min-h-[18rem] min-w-0 flex-col overflow-hidden p-4 sm:min-h-[16rem]">
+        <div className="absolute inset-0" aria-hidden="true">
+          <div className="lb-achievement-media h-full w-full rounded-none border-0" />
+        </div>
         <div className="absolute inset-0 bg-[linear-gradient(180deg,color-mix(in_srgb,var(--team-surface)_24%,transparent),color-mix(in_srgb,var(--team-surface)_94%,transparent)_70%)]" aria-hidden="true" />
-        <div className="relative z-10 flex min-h-0 flex-1 flex-col">
+        <div className="relative z-10 flex flex-1 flex-col gap-4">
           <CompactPanelHeading id="own-player-title" title="Tu perfil en el equipo" icon="account_circle" />
           {player ? (
             <div className="mt-auto min-w-0">
               <div className="flex min-w-0 items-end gap-3">
-                <PlayerAvatar name={player.displayName} size="identity" className="shrink-0" />
+                <PlayerAvatar userId={player.historical ? undefined : player.id} name={player.displayName} size="identity" className="shrink-0" />
                 <div className="min-w-0 pb-1">
                   <span className="inline-flex min-h-6 items-center rounded-full border border-[var(--team-line)] bg-[var(--team-surface)] px-2 text-[0.6875rem] font-semibold text-[var(--team-primary)]">Tú</span>
                   <p className="mt-1 truncate text-[length:var(--lb-text-card-title)] font-extrabold leading-[var(--lb-leading-card-title)] text-[var(--team-text)]" title={player.displayName}>
@@ -128,7 +132,7 @@ function OwnPlayerPanel({ player }: { player: DashboardPlayer | null }) {
                 </div>
               </div>
               <dl className="mt-3 grid grid-cols-3 overflow-hidden rounded-[var(--lb-radius-control)] border border-[var(--team-line)] bg-[color:color-mix(in_srgb,var(--team-surface)_88%,transparent)]">
-                <PlayerMetric label="Posición" value={`#${numberFormatter.format(player.position)}`} />
+                <PlayerMetric label="Posición" value={player.position > 0 ? `#${numberFormatter.format(player.position)}` : "—"} />
                 <PlayerMetric label="Puntos" value={numberFormatter.format(player.puntos)} />
                 <PlayerMetric label="Logros" value={numberFormatter.format(player.logrosCount)} />
               </dl>
@@ -167,7 +171,7 @@ function TeamAdminsPanel({ admins, currentUserId }: { admins: DashboardPlayer[];
         <ul className="mt-2 divide-y divide-[var(--team-line)]">
           {admins.map((admin) => (
             <li key={admin.id} className="flex min-h-16 min-w-0 items-center gap-3 py-2 first:pt-1 last:pb-1">
-              <PlayerAvatar name={admin.displayName} size="session" />
+              <PlayerAvatar userId={admin.historical ? undefined : admin.id} name={admin.displayName} size="session" />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-sm font-semibold text-[var(--team-text)]" title={admin.displayName}>
                   {admin.displayName}{admin.id === currentUserId ? <span className="ml-1 text-xs font-normal text-[var(--team-primary)]">(Tú)</span> : null}
@@ -199,6 +203,7 @@ type MembersDirectoryProps = {
 }
 
 function MembersDirectory({ players, totalPlayers, currentUserId, query, roleFilter, onQueryChange, onRoleFilterChange }: MembersDirectoryProps) {
+  const { slug } = useParams<{ slug: string }>()
   const hasFilters = query.trim().length > 0 || roleFilter !== "ALL"
 
   function clearFilters() {
@@ -252,15 +257,15 @@ function MembersDirectory({ players, totalPlayers, currentUserId, query, roleFil
             {players.length > 0 ? players.map((player) => (
               <tr
                 key={player.id}
-                className={`h-12 border-b border-[var(--team-line)] last:border-b-0 ${player.id === currentUserId ? "bg-[var(--team-primary-soft)]" : ""}`}
+                className={`h-12 border-b border-[var(--team-line)] last:border-b-0 ${player.id === currentUserId ? "bg-[var(--team-surface-low)]" : ""}`}
                 data-player-row={player.position}
               >
-                <td className="px-3 font-[var(--lb-font-data)] font-semibold tabular-nums text-[var(--team-muted)]">{player.position}</td>
+                <td className="px-3 font-[var(--lb-font-data)] font-semibold tabular-nums text-[var(--team-muted)]">{player.position > 0 ? player.position : "—"}</td>
                 <th scope="row" className="min-w-0 px-3 font-normal">
                   <span className="flex min-w-0 items-center gap-2">
-                    <PlayerAvatar name={player.displayName} size="table" />
+                    <PlayerAvatar userId={player.historical ? undefined : player.id} name={player.displayName} size="table" />
                     <span className="min-w-0">
-                      <span className="block max-w-52 truncate font-semibold text-[var(--team-text)]" title={player.displayName}>{player.displayName}</span>
+                      {player.historical ? <span className="block max-w-52 truncate font-semibold text-[var(--team-text)]" title={player.displayName}>{player.displayName}</span> : <Link href={`/equipos/${encodeURIComponent(slug)}/jugadores/${player.id}`} className="block max-w-52 truncate font-semibold text-[var(--team-text)] underline-offset-2 hover:underline focus-visible:outline-2 focus-visible:outline-[var(--lb-color-focus)]" title={player.displayName}>{player.displayName}</Link>}
                       <span className="block text-[0.625rem] leading-4 text-[var(--team-muted)]">
                         {player.id === currentUserId ? "Tú · " : ""}Desde <time dateTime={player.joinedAt}>{formatDate(player.joinedAt)}</time>
                       </span>
@@ -325,7 +330,7 @@ function CompactPanelHeading({ id, title, icon, meta }: { id: string; title: str
     <div className="flex min-h-6 min-w-0 items-center justify-between gap-3">
       <div className="flex min-w-0 items-center gap-2">
         <MaterialIcon name={icon} className="size-4 shrink-0 text-[var(--team-primary)]" />
-        <h2 id={id} className="team-display truncate text-[length:var(--lb-text-section-title)] font-extrabold leading-[var(--lb-leading-section-title)] text-[var(--team-text)]">
+        <h2 id={id} className="team-display text-[length:var(--lb-text-section-title)] font-extrabold leading-[var(--lb-leading-section-title)] text-[var(--team-text)]">
           {title}
         </h2>
       </div>

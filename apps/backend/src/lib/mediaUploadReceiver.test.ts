@@ -195,6 +195,29 @@ test("rechaza formulario parcial, ausencia de archivo, campo inesperado y segund
   })
 })
 
+test("campo de archivo inesperado aborta sin excepción no controlada", async () => {
+  await withRoot(async (root) => {
+    const jpeg = await tinyJpeg()
+    const unhandled: unknown[] = []
+    const onUnhandled = (error: unknown) => { unhandled.push(error) }
+    process.on("uncaughtException", onUnhandled)
+    process.on("unhandledRejection", onUnhandled)
+    const source = Readable.from((async function* () {
+      yield* filePart(byteStream(jpeg), { field: "file" })
+      await new Promise(resolve => setTimeout(resolve, 50))
+    })())
+    try {
+      await assert.rejects(receiveMediaUpload(source, HEADERS, { temporaryRoot: root, jobId: JOB_ONE }), errorCode("UNEXPECTED_FILE_FIELD"))
+      await new Promise(resolve => setImmediate(resolve))
+      assert.deepEqual(unhandled, [])
+      assert.deepEqual(await readdir(root), [])
+    } finally {
+      process.removeListener("uncaughtException", onUnhandled)
+      process.removeListener("unhandledRejection", onUnhandled)
+    }
+  })
+})
+
 test("preabort y validación fallida no consumen el source ni crean workspace", async () => {
   await withRoot(async (root) => {
     let reads = 0

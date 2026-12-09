@@ -86,6 +86,7 @@ export default function AdminPage() {
           <div>
             <p className="portal-kicker">Control de plataforma · 05</p>
             <h1 className="teams-title">Administración</h1>
+            <Link href="/admin/comunidad" className="mt-3 inline-flex min-h-11 items-center underline">Moderación de Comunidad</Link>
             <p className="teams-muted mt-4 max-w-xl">
               Supervisa los equipos activos y revisa las nuevas peticiones de acceso.
             </p>
@@ -120,6 +121,7 @@ export default function AdminPage() {
                   <Link key={team.id} href={`/equipos/${team.slug}`} className="group rounded-[1.25rem] border border-[rgba(173,136,131,.2)] bg-[linear-gradient(145deg,#1e2024,#111317)] p-5 hover:-translate-y-1 hover:border-[#ff5545]">
                     <p className="font-mono text-[.65rem] uppercase tracking-wider text-[#fe9400]">/{team.slug}</p>
                     <h3 className="mt-3 font-[family-name:var(--font-anybody)] text-xl font-extrabold uppercase tracking-[-.04em] text-[#ffb4aa]">{team.nombre}</h3>
+                    <p className="mt-1 text-sm text-[#d7aaa4]">{team.deporte?.nombre ?? "Deporte sin definir"}</p>
                     <dl className="mt-6 flex gap-6 border-t border-[rgba(173,136,131,.18)] pt-4 text-sm">
                       <div><dt className="text-[#d7aaa4]">Miembros</dt><dd className="mt-1 text-lg font-bold text-[#e2e2e8]">{team._count.miembros}</dd></div>
                       <div><dt className="text-[#d7aaa4]">Logros</dt><dd className="mt-1 text-lg font-bold text-[#e2e2e8]">{team._count.logros}</dd></div>
@@ -166,6 +168,7 @@ export default function AdminPage() {
                 </div>
 
                 <dl className="grid gap-4 py-5 text-sm sm:grid-cols-2">
+                  <div><dt className="font-mono text-[.65rem] uppercase tracking-wider text-[#d7aaa4]">Deporte</dt><dd className="mt-1 text-[#e2e2e8]">{request.deporte?.nombre ?? "Sin definir"}</dd></div>
                   <div>
                     <dt className="font-mono text-[.65rem] uppercase tracking-wider text-[#d7aaa4]">Correo oficial</dt>
                     <dd className="mt-1 break-all">
@@ -176,7 +179,7 @@ export default function AdminPage() {
                   </div>
                   <div>
                     <dt className="font-mono text-[.65rem] uppercase tracking-wider text-[#d7aaa4]">Cuenta solicitante</dt>
-                    <dd className="mt-1 break-all text-[#e2e2e8]">{request.user.email}</dd>
+                    <dd className="mt-1 text-[#e2e2e8]">Usuario #{request.user.id}</dd>
                   </div>
                 </dl>
 

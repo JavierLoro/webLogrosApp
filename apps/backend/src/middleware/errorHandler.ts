@@ -7,10 +7,11 @@ import { AppError } from "../errors/AppError"
 //    errores y solo lo invoca cuando algo lanzó. En Express 5, los throw de rutas async se
 //    reenvían aquí automáticamente (en Express 4 había que llamar next(err) a mano).
 export function errorHandler(err: unknown, _req: Request, res: Response, _next: NextFunction) {
-    // 📚 Una respuesta de imagen puede haber empezado antes de fallar el stream;
-    // 📚 Express debe cerrarla, no intentar escribir un segundo cuerpo JSON.
+    // 📚 Si el stream ya empezó, cerramos la conexión sin pasar el error al
+    // 📚 manejador por defecto de Express, que podría registrar la entrada original.
     if (res.headersSent || res.destroyed) {
-        _next(err)
+        console.error({ event: "response_interrupted" })
+        res.destroy()
         return
     }
     // 📚 Un handler puede haber preparado cabeceras de imagen sin enviar bytes:
@@ -27,11 +28,23 @@ export function errorHandler(err: unknown, _req: Request, res: Response, _next: 
     if (err instanceof AppError) {
         // 📚 Error ESPERADO (lo lanzamos nosotros): dentro del if, TS ya sabe que es AppError
         //    (narrowing) → su statusCode y message son seguros de mostrar al cliente.
-        res.status(err.statusCode).json({ error: err.message })
-    } else {
-        // 📚 Error INESPERADO (bug, Prisma...): logueamos el error REAL en el servidor (para
-        //    depurar) pero al cliente solo un 500 genérico → no filtramos stack ni internals.
-        console.error(err)
-        res.status(500).json({ error: "Internal server error" })
+        res.status(err.statusCode).json({ error: err.message, ...(err.code ? { code: err.code } : {}) })
+        return
     }
+
+    // 📚 El parser conserva datos de la petición en el error. Solo usamos su categoría
+    // 📚 para elegir mensajes fijos y construimos el diagnóstico con campos permitidos.
+    if (typeof err === "object" && err !== null && "type" in err) {
+        if (err.type === "entity.parse.failed") {
+            res.status(400).json({ error: "Invalid JSON" })
+            return
+        }
+        if (err.type === "entity.too.large") {
+            res.status(413).json({ error: "Request body too large" })
+            return
+        }
+    }
+
+    console.error({ event: "unexpected_request_error", status: 500 })
+    res.status(500).json({ error: "Internal server error" })
 }

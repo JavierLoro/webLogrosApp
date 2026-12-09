@@ -10,10 +10,18 @@ import { globalDraftsRouter } from "./routes/drafts"
 import authRouter from "./routes/auth"
 import teamsRouter from "./routes/teams"
 import invitationsRouter from "./routes/invitations"
+import notificationsRouter from "./routes/notifications"
 import { errorHandler } from "./middleware/errorHandler"
+import { requireWriteOrigin } from "./middleware/mediaOrigin"
 import prisma from "./lib/prisma"
 import cookieParser from "cookie-parser"
 import { getMediaRuntime, startMediaRuntimeFromEnv } from "./lib/mediaRuntime"
+import { createAvatarRouter } from "./routes/avatars"
+import { createCommunityMediaRouter } from "./routes/communityMedia"
+import { createCommunityDetailRouter, createCommunityRouter } from "./routes/community"
+import { createCommunityDiscoveryRouter } from "./routes/communityDiscovery"
+import { createCommunityModerationRouter } from "./routes/communityModeration"
+import { prepareLegacyClosedRankings } from "./lib/legacyClosedRankings"
 
 const app = express()
 // 📚 trust proxy = 1: detrás de nginx TODAS las peticiones llegan con la IP interna del proxy.
@@ -48,6 +56,7 @@ app.use((req, res, next) => {
   }
   next()
 })
+app.use(requireWriteOrigin())
 // 📚 express.json(): middleware que parsea el body JSON y lo deja en req.body. Sin esto,
 //    req.body sería undefined. Va antes de las rutas que lo necesitan.
 app.use(express.json())
@@ -78,10 +87,17 @@ app.get("/", (_req, res) => {
 
 // 📚 Montaje de routers bajo su prefijo: todo lo de authRouter cuelga de /auth, etc.
 //    El ORDEN de los app.use define la cadena de middlewares que atraviesa cada petición.
-app.use(globalDraftsRouter)
 app.use("/auth", authRouter)
+app.use(globalDraftsRouter)
+app.use(createAvatarRouter({ global: true, getRuntime: getMediaRuntime }))
+app.use(createCommunityMediaRouter({ getRuntime: getMediaRuntime }))
+app.use(createCommunityDiscoveryRouter())
+app.use(createCommunityModerationRouter({ getRuntime: getMediaRuntime }))
+app.use(createCommunityDetailRouter({}))
 app.use("/invitaciones", invitationsRouter)
+app.use("/notificaciones", notificationsRouter)
 app.use("/equipos", teamsRouter)
+app.use("/equipos/:slug/comunidad", createCommunityRouter({ getRuntime: getMediaRuntime }))
 app.use("/equipos/:slug", equiposRouter)
 
 
@@ -93,6 +109,8 @@ app.use(errorHandler)
 // 📚 El composition root crea infraestructura antes de escuchar. Si media está
 // 📚 activado y falla su configuración, no publicamos rutas que aparenten funcionar.
 async function main(): Promise<void> {
+  // 📚 Las temporadas antiguas fijan su base histórica antes de aceptar cambios que afecten a sus puntos.
+  await prepareLegacyClosedRankings()
   const media = await startMediaRuntimeFromEnv()
   const server = app.listen(PORT)
   // 📚 La petición HTTP también tiene límite: no basta con limitar el tiempo de Sharp

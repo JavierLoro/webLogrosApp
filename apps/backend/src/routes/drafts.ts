@@ -9,6 +9,7 @@ import { draftCreateSchema, draftUpdateSchema, draftVersionSchema } from "../sch
 import { createDraft, updateDraft, discardDraft, draftSelect, DRAFT_LIMIT } from "../lib/achievementDrafts"
 import { getMediaRuntime } from "../lib/mediaRuntime"
 import prisma from "../lib/prisma"
+import { presentDrafts } from "../lib/draftVisibility"
 
 // 📚 Solo los metadatos agregados de borradores inaccesibles salen de esta consulta global; nunca sus equipos ni IDs.
 export const globalDraftsRouter = express.Router()
@@ -18,10 +19,10 @@ globalDraftsRouter.get("/borradores", authMiddleware, async (req, res) => {
   const userId = req.userId!
   const result = await prisma.$transaction(async tx => {
     // 📚 El snapshot repetible mantiene coherentes el total y la lista aunque otra pestaña libere una plaza.
-    const memberships = await tx.teamMembership.findMany({ where: { userId }, select: { teamId: true } })
-    const rows = await tx.achievementDraft.findMany({ where: { userId, status: "DRAFT", teamId: { in: memberships.map(m => m.teamId) } }, select: { ...draftSelect, team: { select: { slug: true, nombre: true } } }, orderBy: { createdAt: "desc" } })
+    const memberships = await tx.teamMembership.findMany({ where: { userId, archivedAt: null }, select: { teamId: true } })
+    const rows = await tx.achievementDraft.findMany({ where: { userId, status: "DRAFT", teamId: { in: memberships.map(m => m.teamId) } }, select: { ...draftSelect, originVersionId: true, team: { select: { slug: true, nombre: true } } }, orderBy: { createdAt: "desc" } })
     const total = await tx.achievementDraft.count({ where: { userId, status: "DRAFT" } })
-    return { borradores: rows, totalOcupado: total, limite: DRAFT_LIMIT, inaccesibles: total - rows.length }
+    return { borradores: await presentDrafts(tx, rows), totalOcupado: total, limite: DRAFT_LIMIT, inaccesibles: total - rows.length }
   }, { isolationLevel: "RepeatableRead" })
   res.json(result)
 })
@@ -35,22 +36,32 @@ function uuid(value: unknown): string {
   return parsed.data.toLowerCase()
 }
 router.post("/borradores", requireMediaOrigin, validate(draftCreateSchema), async (req, res) => {
-  res.status(201).json(await createDraft(req.userId!, req.team!.id, req.body.purpose, req.body.fields))
+  res.status(201).json({ ...await createDraft(req.userId!, req.team!.id, req.body.purpose, req.body.fields), hasCommunitySource: false, sourceConfiguration: null })
 })
 router.get("/borradores", async (req, res) => {
-  res.json(await prisma.achievementDraft.findMany({ where: { userId: req.userId!, teamId: req.team!.id, status: "DRAFT" }, select: draftSelect, orderBy: { createdAt: "desc" } }))
+  const rows = await prisma.achievementDraft.findMany({ where: { userId: req.userId!, teamId: req.team!.id, status: "DRAFT" }, select: { ...draftSelect, originVersionId: true }, orderBy: { createdAt: "desc" } })
+  res.json(await presentDrafts(prisma, rows))
 })
 router.get("/borradores/:id", async (req, res) => {
-  const row = await prisma.achievementDraft.findFirst({ where: { id: uuid(req.params.id), userId: req.userId!, teamId: req.team!.id }, select: draftSelect })
+  const row = await prisma.achievementDraft.findFirst({ where: { id: uuid(req.params.id), userId: req.userId!, teamId: req.team!.id }, select: { ...draftSelect, originVersionId: true } })
   if (!row) throw new AppError(404, "Borrador no encontrado")
   // 📚 Los textos terminales no son otro historial: una aprobación puede haber convertido el logro en secreto.
-  res.json(row.status === "DRAFT" ? row : { ...row, fields: {} })
+  const [visible] = await presentDrafts(prisma, [row])
+  res.json(row.status === "DRAFT" ? visible : { ...visible, fields: {} })
 })
 router.patch("/borradores/:id", requireMediaOrigin, validate(draftUpdateSchema), async (req, res) => {
-  res.json(await updateDraft(req.userId!, req.team!.id, uuid(req.params.id), req.body.version, req.body.fields))
+  const updated = await updateDraft(req.userId!, req.team!.id, uuid(req.params.id), req.body.version, req.body.fields)
+  const row = await prisma.achievementDraft.findFirst({ where: { id: updated.id, userId: req.userId!, teamId: req.team!.id }, select: { ...draftSelect, originVersionId: true } })
+  if (!row) throw new AppError(404, "Borrador no encontrado")
+  const [visible] = await presentDrafts(prisma, [row])
+  res.json(visible)
 })
 router.post("/borradores/:id/descartar", requireMediaOrigin, validate(draftVersionSchema), async (req, res) => {
-  res.json(await discardDraft(req.userId!, req.team!.id, uuid(req.params.id), req.body.version))
+  const discarded = await discardDraft(req.userId!, req.team!.id, uuid(req.params.id), req.body.version)
+  const row = await prisma.achievementDraft.findFirst({ where: { id: discarded.id, userId: req.userId!, teamId: req.team!.id }, select: { ...draftSelect, originVersionId: true } })
+  if (!row) throw new AppError(404, "Borrador no encontrado")
+  const [visible] = await presentDrafts(prisma, [row])
+  res.json(visible)
   getMediaRuntime()?.wake()
 })
 export default router

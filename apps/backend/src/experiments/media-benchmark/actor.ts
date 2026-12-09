@@ -19,6 +19,7 @@ import { errorHandler } from "../../middleware/errorHandler"
 import type { MediaPublicationStore } from "../../lib/mediaPublication"
 import type { executeMediaImage as ExecuteMediaImage } from "../../lib/mediaImageExecutor"
 import { resolve } from "node:path"
+import { safeErrorClass } from "./observability"
 
 // 📚 El protocolo estricto deja que el runner controle paths y UUID sin aceptar
 // 📚 campos inesperados que podrían cambiar el alcance del experimento.
@@ -83,9 +84,15 @@ class ExecutionGate {
 
 // 📚 El wrapper conserva exactamente la interfaz productiva y registra solo las
 // 📚 claves enviadas por esta vida del actor para poder retirarlas al cerrar.
-function trackedStore(store: ObjectStore, keys: Set<string>): MediaPublicationStore & { destroy(): void } {
+function trackedStore(store: ObjectStore, keys: Set<string>, putMetrics: JsonRecord[]): MediaPublicationStore & { destroy(): void } {
   return {
-    put: async (key, body, contentType) => { keys.add(key); await store.put(key, body, contentType) },
+    put: async (key, body, contentType) => {
+      const started = performance.now(), at = new Date().toISOString(), bytes = body.byteLength
+      const jobId = /\/jobs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\//i.exec(key)?.[1]
+      keys.add(key)
+      try { await store.put(key, body, contentType); putMetrics.push({ operation: "put", at, jobId, milliseconds: performance.now() - started, bytes, result: "ok" }) }
+      catch (error) { putMetrics.push({ operation: "put", at, jobId, milliseconds: performance.now() - started, bytes, result: "error", errorClass: safeErrorClass(error) }); throw error }
+    },
     head: (key) => store.head(key),
     get: (key) => store.get(key),
     delete: (key) => store.delete(key),
@@ -155,6 +162,21 @@ async function counts(db: PrismaClient): Promise<JsonRecord> {
   return { users, teams, memberships, achievements, jobs, assets, cleanups, owners, orphanCleanups }
 }
 
+async function terminalSnapshot(db: PrismaClient, teamId: number): Promise<JsonRecord> {
+  // 📚 Se consulta después de runtime.stop: el snapshot representa el estado
+  // 📚 terminal de workers, no una fotografía tomada mientras aún procesaban.
+  const jobs = await db.mediaJob.findMany({ where: { teamId }, select: safeJobSelect, orderBy: { createdAt: "asc" } })
+  const [active, waiting, pendingCleanupCount, readyReferences] = await Promise.all([
+    db.mediaJob.count({ where: { status: { in: [...activeStatuses] } } }),
+    db.mediaJob.count({ where: { teamId, status: "QUEUED" } }),
+    db.mediaAssetCleanup.count({ where: { status: "PENDING", asset: { teamId } } }),
+    db.$queryRaw<Array<{ id: number; imageAssetId: string | null; state: string }>>`SELECT logro."id", logro."imageAssetId", asset."state" FROM "Logro" AS logro JOIN "MediaAsset" AS asset ON asset."id" = logro."imageAssetId" WHERE logro."teamId" = ${teamId} AND asset."state" = 'READY' ORDER BY logro."id" ASC`,
+  ])
+  const assets = await db.mediaAsset.findMany({ where: { teamId }, select: { variants: true } })
+  const variantSizes = assets.flatMap(({ variants }) => Array.isArray(variants) ? variants.flatMap((v) => typeof v === "object" && v !== null ? [{ width: (v as any).width, height: (v as any).height, byteLength: (v as any).size }] : []) : [])
+  return { jobs, counts: { globalActive: active, ownWaiting: waiting, pendingCleanupCount }, readyReferences, variantSizes }
+}
+
 async function cleanupFixture(input: {
   db: PrismaClient; runId: string; userId: number; teamId: number; ownerId: string; runtime: MediaRuntime | null;
   server: Server | null; keys: Set<string>; store: ObjectStore; before: JsonRecord;
@@ -163,14 +185,33 @@ async function cleanupFixture(input: {
   if (input.server?.listening) {
     await new Promise<void>((resolveClose, reject) => input.server!.close((error) => error ? reject(error) : resolveClose()))
   }
+  // 📚 Sin HTTP nuevo, dejamos terminar los admitidos antes del stop cooperativo,
+  // que abortaría workers activos y falsearía la causa original del ensayo.
+  const drainDeadline = Date.now() + 240_000
+  while (input.runtime && await input.db.mediaJob.count({ where: { teamId: input.teamId, status: { in: [...activeStatuses] } } })) {
+    if (Date.now() >= drainDeadline) { errors.push("JOB_DRAIN_TIMEOUT"); break }
+    input.runtime.wake()
+    await new Promise(resolve => setTimeout(resolve, 100))
+  }
   let objectsRemoved = 0
+  let terminal: JsonRecord = {}
   if (input.runtime) {
     try { await input.runtime.stop() } catch {
       errors.push("RUNTIME_STOP_FAILED")
       input.store.destroy()
       const after = await counts(input.db).catch(() => ({}))
-      return { before: input.before, after, objectsRemoved, errors, fixturePreserved: true, namespace: `media-benchmark-${input.runId}` }
+      terminal = await terminalSnapshot(input.db, input.teamId).catch(() => ({}))
+      return { before: input.before, after, objectsRemoved, errors, fixturePreserved: true, namespace: `media-benchmark-${input.runId}`, terminalSnapshot: terminal }
     }
+  }
+  try { terminal = await terminalSnapshot(input.db, input.teamId) }
+  catch {
+    input.store.destroy()
+    return { before: input.before, after: await counts(input.db), objectsRemoved, errors: ["TERMINAL_SNAPSHOT_FAILED"], fixturePreserved: true }
+  }
+  if (errors.length) {
+    input.store.destroy()
+    return { before: input.before, after: await counts(input.db), objectsRemoved, errors, fixturePreserved: true, terminalSnapshot: terminal }
   }
   for (const key of input.keys) {
     try {
@@ -182,7 +223,7 @@ async function cleanupFixture(input: {
   input.store.destroy()
   if (errors.length > 0) {
     const after = await counts(input.db).catch(() => ({}))
-    return { before: input.before, after, objectsRemoved, errors, fixturePreserved: true, namespace: `media-benchmark-${input.runId}` }
+    return { before: input.before, after, objectsRemoved, errors, fixturePreserved: true, namespace: `media-benchmark-${input.runId}`, terminalSnapshot: terminal }
   }
   try {
     await input.db.$transaction(async (tx) => {
@@ -203,7 +244,7 @@ async function cleanupFixture(input: {
     })
   } catch { errors.push("FIXTURE_CLEANUP_FAILED") }
   const after = await counts(input.db).catch(() => ({}))
-  return { before: input.before, after, objectsRemoved, errors, namespace: `media-benchmark-${input.runId}` }
+  return { before: input.before, after, objectsRemoved, errors, namespace: `media-benchmark-${input.runId}`, terminalSnapshot: terminal }
 }
 
 // 📚 El actor es un proceso aislado: carga el entorno heredado, valida el destino,
@@ -234,7 +275,8 @@ async function runActor(raw: unknown): Promise<void> {
   // 📚 comprobar y borrar objetos propios después de que el runtime haya parado.
   const cleanupStore = new ObjectStore(objectConfig)
   const keys = new Set<string>()
-  const store = trackedStore(baseStore, keys)
+  const putMetrics: JsonRecord[] = []
+  const store = trackedStore(baseStore, keys, putMetrics)
   const gate = new ExecutionGate()
   const executor = require("../../lib/mediaImageExecutor") as { executeMediaImage: typeof ExecuteMediaImage }
   const realExecute = executor.executeMediaImage
@@ -320,7 +362,7 @@ async function runActor(raw: unknown): Promise<void> {
         // 📚 Primero confirmamos que stopped llegó por stdout; después destruimos
         // 📚 stdin y cerramos IPC, dejando que Node salga cuando todos los handles
         // 📚 del server, Prisma y los workers estén realmente drenados.
-        await new Promise<void>((resolveFlush) => send({ type: "stopped", requestId, cleanup, activeResourceCounts }, () => resolveFlush()))
+        await new Promise<void>((resolveFlush) => send({ type: "stopped", requestId, cleanup, terminalSnapshot: cleanup.terminalSnapshot, activeResourceCounts, putMetrics }, () => resolveFlush()))
         process.stdin.destroy()
         if (process.connected) process.disconnect?.()
       })()

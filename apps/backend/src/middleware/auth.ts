@@ -3,6 +3,7 @@ import jwt from "jsonwebtoken"
 // 📚 JWT_SECRET validado en config/env (fail-fast), no process.env["JWT_SECRET"]!
 import { JWT_SECRET } from "../config/env"
 import { AUTH_COOKIE } from "../lib/authCookie"
+import { requireAgeCheck } from "./ageCheck"
 
 const SECRET = JWT_SECRET
 
@@ -10,7 +11,7 @@ const SECRET = JWT_SECRET
 //    Un middleware Express recibe (req, res, next): puede cortar la petición (res.status...)
 //    o dejarla pasar llamando a next(). Aquí: verifica el JWT y, si es válido, inyecta
 //    el userId en req para que la ruta sepa quién es el usuario.
-export function authMiddleware(req: Request, res: Response, next: NextFunction) {
+export function authOnlyMiddleware(req: Request, res: Response, next: NextFunction) {
   // 📚 cookieParser ya convirtió la cabecera Cookie en req.cookies. Reutilizar
   // 📚 AUTH_COOKIE evita que login y autenticación discrepen sobre el nombre.
   const token = req.cookies?.[AUTH_COOKIE]
@@ -26,7 +27,11 @@ export function authMiddleware(req: Request, res: Response, next: NextFunction) 
   try {
     // 📚 jwt.verify comprueba la firma con SECRET. Si el token fue manipulado o expiró,
     //    LANZA → caemos al catch. El "as { userId }" tipa el payload que nosotros firmamos.
-    const payload = jwt.verify(token, SECRET) as { userId: number }
+    const payload = jwt.verify(token, SECRET) as { userId?: unknown }
+    if (typeof payload.userId !== "number" || !Number.isInteger(payload.userId) || payload.userId < 1) {
+      res.status(401).json({ error: "Token inválido" })
+      return
+    }
     // 📚 Inyectamos userId en req para las rutas siguientes.
     req.userId = payload.userId
     // 📚 next(): todo OK, pasa el control a la siguiente función (la ruta protegida).
@@ -34,4 +39,10 @@ export function authMiddleware(req: Request, res: Response, next: NextFunction) 
   } catch {
     res.status(401).json({ error: "Token inválido" })
   }
+}
+
+// 📚 La variante protegida compone autenticación y política: cada ruta privada
+//    comprueba ambos estados aunque se monte fuera del composition root.
+export function authMiddleware(req: Request, res: Response, next: NextFunction) {
+  authOnlyMiddleware(req, res, () => { void requireAgeCheck(req, res, next) })
 }

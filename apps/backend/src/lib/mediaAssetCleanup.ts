@@ -1,7 +1,7 @@
 import { Prisma, PrismaClient } from "@prisma/client"
 import { z } from "zod"
 import { AppError } from "../errors/AppError"
-import { parseImageTarget, imageObjectKey, imageReferenceCount } from "./mediaTargets"
+import { parseImageTarget, imageObjectKey, imageReferenceCount, imageTargetMatches } from "./mediaTargets"
 import prisma from "./prisma"
 import { mediaAssetVariantSchema } from "./mediaPublication"
 
@@ -17,12 +17,12 @@ const cleanupIdSchema = z.string().uuid()
 // 📚 Cada clave se vuelve a contrastar con el manifiesto duradero antes del borrado para que un registro corrupto no amplíe su alcance.
 function cleanupKeysMatchAsset(
   keys: string[], variants: z.infer<typeof mediaAssetVariantSchema>[], resourceKey: string,
-  teamId: number, jobId: string,
+  asset: { teamId: number | null; globalOwnerId: number | null }, job: { id: string; teamId: number | null; ownerId: number },
 ): boolean {
   const target = parseImageTarget(resourceKey)
-  if (!target || target.teamId !== teamId) return false
+  if (!target || !imageTargetMatches(target, job, asset)) return false
   const expected = variants.map(({ filename }) =>
-    imageObjectKey(target, jobId, filename)).sort()
+    imageObjectKey(target, job.id, filename)).sort()
   return keys.length === expected.length
     && [...keys].sort().every((key, index) => key === expected[index])
 }
@@ -37,14 +37,14 @@ export async function cleanupMediaAssetCleanup(
   const cleanup = await db.mediaAssetCleanup.findUnique({
     where: { id: cleanupId },
     include: {
-      asset: { select: { id: true, teamId: true, state: true, variants: true, job: { select: { id: true, resourceKey: true } } } },
+      asset: { select: { id: true, teamId: true, globalOwnerId: true, state: true, variants: true, job: { select: { id: true, resourceKey: true, teamId: true, ownerId: true } } } },
     },
   })
   if (!cleanup) throw new AppError(404, "No se encontró la limpieza del asset")
 
   const variantsResult = z.array(mediaAssetVariantSchema).min(1).max(3).safeParse(cleanup.asset.variants)
   if (cleanup.asset.state !== "RETIRED" || !variantsResult.success
-    || !cleanupKeysMatchAsset(cleanup.keys, variantsResult.data, cleanup.asset.job.resourceKey, cleanup.asset.teamId, cleanup.asset.job.id)) {
+    || !cleanupKeysMatchAsset(cleanup.keys, variantsResult.data, cleanup.asset.job.resourceKey, cleanup.asset, cleanup.asset.job)) {
     throw new AppError(409, "La limpieza no coincide con un asset retirado")
   }
 

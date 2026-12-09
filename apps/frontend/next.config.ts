@@ -2,7 +2,7 @@ import type { NextConfig } from "next";
 import path from "path";
 
 const nextConfig: NextConfig = {
-  allowedDevOrigins: ["192.168.1.163"],
+  allowedDevOrigins: process.env.LOCKERBOARD_DEV_ORIGINS?.split(",").map((origin) => origin.trim()).filter(Boolean) ?? [],
   // 📚 outputFileTracingRoot: en este monorepo manual, le dice a Next dónde está la raíz
   //    real (../../) para que rastree bien las dependencias al empaquetar.
   outputFileTracingRoot: path.join(__dirname, "../../"),

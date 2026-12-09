@@ -597,7 +597,7 @@ async function assertTemporaryCapacity(
 
 // 📚 El recorrido no sigue symlinks y solo cuenta los nombres que produce recepción
 // 📚 y Sharp; un archivo inesperado bloquea admisiones sin borrarlo ni ocultarlo.
-async function measureTemporaryUsage(root: string): Promise<number> {
+export async function measureTemporaryUsage(root: string): Promise<number> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       return await scanTemporaryUsage(root)
@@ -629,7 +629,9 @@ async function scanTemporaryUsage(root: string): Promise<number> {
       const childPath = join(directory, child.name)
       const childInfo = await lstat(childPath)
       if (child.name === RECEIPT_OWNER_MARKER) {
-        if (!childInfo.isFile() || childInfo.isSymbolicLink() || childInfo.size <= 0
+        // 📚 El marker vacío puede observarse entre open y write; contar cero no
+        // concede propiedad ni autoriza limpieza, que siguen usando el claim.
+        if (!childInfo.isFile() || childInfo.isSymbolicLink()
           || childInfo.size > MAX_RECEIPT_MARKER_BYTES) throw new Error("INVALID_RECEIPT_OWNER_MARKER")
         markerBytes += childInfo.size
         continue

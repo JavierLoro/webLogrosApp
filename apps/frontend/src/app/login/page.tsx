@@ -1,16 +1,27 @@
 // 📚 "use client": marca este archivo como CLIENT COMPONENT → se ejecuta en el navegador
-//    del visitante. Necesario porque usa useState, eventos y localStorage, que no existen
+//    del visitante. Necesario porque usa estado y eventos del navegador, que no existen
 //    en un Server Component (que corre en el servidor).
 "use client"
 
-import { useRef, useState } from "react"
+import { Suspense, useRef, useState } from "react"
 import Link from "next/link"
 // 📚 useRouter (de next/navigation): permite navegar por código desde un Client Component.
-import { useRouter } from "next/navigation"
+import { useRouter, useSearchParams } from "next/navigation"
 import { AuthError, AuthField, AuthFormHeader, AuthSubmitButton, PasswordField } from "@/app/components/auth/AuthFields"
 import { AuthLayout } from "@/app/components/auth/AuthLayout"
 import { apiFetch, ApiError } from "@/lib/api"
 import type { LoginResponse } from "@/types/api"
+import { authDestination, clearAuthCache } from "@/lib/authSession"
+
+function RegistrationNotice() {
+  const showNotice = useSearchParams().get("registro") === "1"
+  if (!showNotice) return null
+  return (
+    <p role="status" className="mt-4 text-sm leading-5 text-[var(--lb-color-text-secondary)]">
+      Puedes intentar iniciar sesión con tu correo y contraseña.
+    </p>
+  )
+}
 
 export default function LoginPage() {
   const router = useRouter()
@@ -36,10 +47,9 @@ export default function LoginPage() {
         method: "POST",
         body: JSON.stringify({ email, password }),
       })
-      localStorage.setItem("teams", JSON.stringify(data.teams))
-      localStorage.setItem("isSuperAdmin", JSON.stringify(data.isSuperAdmin))
+      clearAuthCache()
       window.dispatchEvent(new Event("auth-change"))
-      router.push(data.teams.length === 1 ? `/equipos/${data.teams[0].slug}` : "/equipos")
+      router.push(authDestination(data))
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "No se pudo conectar con el servidor")
     } finally {
@@ -56,6 +66,9 @@ export default function LoginPage() {
       footer={<p>¿Aún no tienes cuenta? <Link href="/register" className="font-semibold text-[var(--lb-color-accent-hover)] underline decoration-transparent underline-offset-4 hover:decoration-current focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-[var(--lb-color-focus)]">Regístrate</Link></p>}
     >
       <AuthFormHeader id="login-heading" title="Bienvenido de nuevo" subtitle="Entra en tu equipo y sigue sumando." />
+      <Suspense fallback={null}>
+        <RegistrationNotice />
+      </Suspense>
 
       <form onSubmit={handleSubmit} aria-busy={submitting}>
         <AuthField

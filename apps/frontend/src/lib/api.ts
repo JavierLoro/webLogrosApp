@@ -2,11 +2,13 @@ import type { ApiErrorBody } from "@/types/api"
 
 export class ApiError extends Error {
   readonly status: number
+  readonly code?: string
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, code?: string) {
     super(message)
     this.name = "ApiError"
     this.status = status
+    this.code = code
   }
 }
 
@@ -16,7 +18,7 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
   const { headers, ...request } = options
   const requestHeaders = new Headers(headers)
 
-  if (request.body && !requestHeaders.has("Content-Type")) {
+  if (request.body && !(request.body instanceof FormData) && !requestHeaders.has("Content-Type")) {
     requestHeaders.set("Content-Type", "application/json")
   }
 
@@ -29,7 +31,11 @@ export async function apiFetch<T>(path: string, options: ApiFetchOptions = {}): 
       // Responses without JSON still become a consistent ApiError below.
     }
 
-    throw new ApiError(body.error ?? body.message ?? "No se pudo completar la petición", response.status)
+    if (response.status === 403 && body.code === "AGE_CHECK_REQUIRED") {
+      try { localStorage.removeItem("teams"); localStorage.removeItem("isSuperAdmin") } catch {}
+      window.dispatchEvent(new Event("auth-change"))
+    }
+    throw new ApiError(body.error ?? body.message ?? "No se pudo completar la petición", response.status, body.code)
   }
 
   if (response.status === 204) return undefined as T

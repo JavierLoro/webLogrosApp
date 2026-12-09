@@ -1,0 +1,25 @@
+.media:global(.lb-achievement-media) { aspect-ratio: 3 / 2; }
+.definition { min-width: 0; overflow-wrap: anywhere; }
+.definition h1 { font-size: clamp(2.25rem, 3.4vw, 3.5rem); font-weight: 800; line-height: 1; }
+.classification { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
+.classification span { border: 1px solid var(--team-line); border-radius: 6px; padding: 6px 10px; }
+.criteria { display: grid; gap: 7px; margin-top: 8px; }
+.criteria li { display: flex; align-items: flex-start; gap: 8px; }
+.criteria li span { display: grid; width: 30px; height: 30px; flex: none; place-items: center; border-radius: 50%; background: var(--team-surface-high); font-weight: 700; }
+.criteria li p { flex: 1; min-width: 0; border: 1px solid var(--team-line); border-radius: 6px; padding: 5px 9px; white-space: pre-wrap; }
+.levels { width: 100%; margin-top: 20px; border-collapse: collapse; font-size: 14px; }
+.levels th, .levels td { padding: 9px 6px; text-align: left; border-bottom: 1px solid var(--team-line); }
+.levels thead { background: var(--team-surface); }
+.levels th:not(:first-child), .levels td:not(:first-child) { text-align: center; }
+.levels td:first-child span { display: inline-block; width: 12px; height: 12px; margin-right: 7px; border-radius: 50%; }
+.BRONZE { background: #b9784a; } .SILVER { background: #b4b8bc; } .GOLD { background: #f6b536; } .PLATINUM { background: #bdc9ed; }
+.actions { align-self: start; min-width: 0; border: 1px solid var(--team-line); border-radius: var(--lb-radius-panel); background: var(--team-surface); padding: 20px; }
+.metrics { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.metrics button, .metrics > span { display: inline-flex; min-height: 44px; align-items: center; gap: 6px; border: 1px solid var(--team-line); border-radius: 6px; padding: 6px 10px; }
+.metrics button[aria-pressed="true"] { color: var(--team-primary); }
+.metrics svg { width: 20px; height: 20px; flex: none; }
+.originIdentity { display: flex; align-items: center; gap: 10px; margin-top: 10px; font-weight: 700; }
+.originLogo { width: 44px; height: 44px; flex: none; }
+.detailBanner { width: 100%; margin-top: 28px; border: 1px solid var(--team-line); border-radius: var(--lb-radius-panel); }
+.detailBanner img { display: block; width: 100%; height: auto; aspect-ratio: 16 / 3; border-radius: inherit; object-fit: cover; }
+@media (max-width: 1279px) { .actions { padding: 0; border: 0; background: transparent; } }

@@ -1,32 +1,92 @@
+# Desarrollo CT 112. Configuración privada en .env; véase .env.example.
 services:
   db:
     image: postgres:16
     container_name: weblogros_db
     environment:
-      POSTGRES_USER: admin
-      POSTGRES_PASSWORD: admin123
-      POSTGRES_DB: weblogros
+      POSTGRES_USER: ${POSTGRES_USER:?Falta POSTGRES_USER en .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Falta POSTGRES_PASSWORD en .env}
+      POSTGRES_DB: ${POSTGRES_DB:?Falta POSTGRES_DB en .env}
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  seaweedfs:
+    image: chrislusf/seaweedfs:4.47
+    container_name: weblogros_media
+    command: ["mini", "-dir=/data"]
+    # 📚 Evita la ventana TCP interna insuficiente reproducida en CT112; solo afecta a este contenedor.
+    sysctls:
+      net.ipv4.tcp_rmem: "4096 1048576 33554432"
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Falta AWS_ACCESS_KEY_ID en .env}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Falta AWS_SECRET_ACCESS_KEY en .env}
+      S3_BUCKET: ${S3_BUCKET:-lockerboard-media-dev}
+      # Objetivo del GC de Go; no impone un límite duro de memoria.
+      GOMEMLIMIT: 384MiB
+    volumes:
+      - media_data:/data
+    # S3 y las interfaces administrativas no se publican en el host.
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -S -O /dev/null http://127.0.0.1:8333/ 2>&1 | grep -q '403 Forbidden'"]
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 15s
 
   backend:
     build: ./apps/backend
     container_name: weblogros_backend
     environment:
-      DATABASE_URL: postgresql://admin:admin123@db:5432/weblogros
-      JWT_SECRET: clave_secreta_muy_larga_y_aleatoria_weblogros_2026
+      # HTTP privado de desarrollo: la cookie Secure se reserva para producción HTTPS.
+      NODE_ENV: development
+      DATABASE_URL: ${DATABASE_URL:?Falta DATABASE_URL en .env}
+      JWT_SECRET: ${JWT_SECRET:?Falta JWT_SECRET en .env}
+      MEDIA_ENABLED: "true"
+      MEDIA_TEMP_ROOT: /var/lib/weblogros/media-tmp
+      MEDIA_ALLOWED_ORIGINS: ${MEDIA_ALLOWED_ORIGINS:?Falta MEDIA_ALLOWED_ORIGINS en .env}
+      S3_ENDPOINT: http://seaweedfs:8333
+      S3_REGION: us-east-1
+      S3_BUCKET: ${S3_BUCKET:-lockerboard-media-dev}
+      S3_FORCE_PATH_STYLE: "true"
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?Falta AWS_ACCESS_KEY_ID en .env}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?Falta AWS_SECRET_ACCESS_KEY en .env}
+    volumes:
+      - media_temporary:/var/lib/weblogros/media-tmp
     depends_on:
-      - db
+      db:
+        condition: service_healthy
+      seaweedfs:
+        condition: service_healthy
+    stop_grace_period: 150s
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
 
   frontend:
     build: ./apps/frontend
     container_name: weblogros_frontend
     environment:
+      NODE_ENV: production
       BACKEND_URL: http://backend:3001
     depends_on:
-      - backend
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
 
   nginx:
     image: nginx:alpine
@@ -36,9 +96,17 @@ services:
     volumes:
       - ./infra/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     depends_on:
-      - frontend
-      - backend
-
+      frontend:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/api/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
 
 volumes:
   postgres_data:
+  media_data:
+  media_temporary:

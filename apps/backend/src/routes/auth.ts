@@ -6,13 +6,14 @@ import jwt from "jsonwebtoken"
 import prisma from "../lib/prisma"
 import { JWT_SECRET } from "../config/env"
 import { validate } from "../middleware/validate"
-import { registerSchema, loginSchema } from "../schemas/auth"
+import { registerSchema, loginSchema, ageCheckSchema } from "../schemas/auth"
 import { registerLimiter, loginLimiter } from "../middleware/rateLimit"
 import { clearAuthCookie, setAuthCookie } from "../lib/authCookie"
-import { authMiddleware } from "../middleware/auth"
-import type { Prisma } from "@prisma/client"
+import { authMiddleware, authOnlyMiddleware } from "../middleware/auth"
+import { Prisma } from "@prisma/client"
 import { profileSchema } from "../schemas/profile"
 import { AppError } from "../errors/AppError"
+import { assertEligibleBirthDate, AGE_POLICY_VERSION } from "../lib/ageEligibility"
 
 
 // 📚 Router de Express: mini-app con sus rutas, que server.ts monta bajo el prefijo /auth.
@@ -22,9 +23,10 @@ const SECRET = JWT_SECRET
 // 📚 Proyección explícita: el perfil privado incluye identidad y membresías propias,
 // 📚 pero nunca hash, permisos globales ni el displayName antiguo de User.
 const profileSelect = {
-  id: true, email: true, firstName: true, lastName: true,
+  id: true, email: true, firstName: true, lastName: true, globalAlias: true, firstSurname: true, secondSurname: true,
   memberships: {
-    select: { role: true, displayName: true, team: { select: { slug: true, nombre: true } } },
+    where: { archivedAt: null },
+    select: { role: true, displayName: true, showSecondSurname: true, team: { select: { slug: true, nombre: true, identityDisplayMode: true } } },
     orderBy: [{ joinedAt: "asc" }, { id: "asc" }],
   },
 } satisfies Prisma.UserSelect
@@ -34,21 +36,34 @@ const profileSelect = {
 router.get("/profile", authMiddleware, async (req: Request, res: Response) => {
   const user = await prisma.user.findUnique({ where: { id: req.userId! }, select: profileSelect })
   if (!user) throw new AppError(401, "Sesión no válida")
-  res.json(user)
+  res.json({ ...user, identitySetupRequired: !user.firstName?.trim() || !user.globalAlias || !user.firstSurname })
+})
+
+// 📚 Esta ruta es una precondición informativa: no elimina ni promete eliminar cuentas.
+router.get("/account-deletion-check", authMiddleware, async (req, res) => {
+  res.setHeader("Cache-Control", "no-store")
+  // 📚 La titularidad impide borrar la cuenta, no el rol de administrador. Consultar Team
+  // 📚 también protege una propiedad aunque su membresía esté ausente o sea inconsistente.
+  const teams = await prisma.team.findMany({ where: { ownerUserId: req.userId! }, select: { slug: true, nombre: true }, orderBy: { id: "asc" } })
+  res.json({ handoverRequired: teams.length > 0, teams: teams.map(team => ({ ...team, isOwner: true })) })
 })
 
 // 📚 PATCH modifica solo la identidad global. Los alias pertenecen a TeamMembership
 // 📚 y permanecen intactos; reenviar los mismos nombres produce el mismo estado.
 router.patch("/profile", authMiddleware, validate(profileSchema), async (req: Request, res: Response) => {
-  const { firstName, lastName } = req.body
+  const { firstName, globalAlias, firstSurname, secondSurname } = req.body
   const user = await prisma.$transaction(async tx => {
     // 📚 updateMany devuelve count=0 si la cuenta desapareció, sin convertir un JWT
     // 📚 de una cuenta eliminada en un error interno de Prisma.
-    const updated = await tx.user.updateMany({ where: { id: req.userId! }, data: { firstName, lastName } })
+    const current = await tx.user.findUnique({ where: { id: req.userId! }, select: { secondSurname: true } })
+    if (!current) throw new AppError(401, "Sesión no válida")
+    const nextSecond = secondSurname === undefined ? current.secondSurname : secondSurname
+    const lastName = [firstSurname, nextSecond].filter(Boolean).join(" ")
+    const updated = await tx.user.updateMany({ where: { id: req.userId! }, data: { firstName, lastName, globalAlias, firstSurname, secondSurname: nextSecond } })
     if (updated.count !== 1) throw new AppError(401, "Sesión no válida")
     return tx.user.findUniqueOrThrow({ where: { id: req.userId! }, select: profileSelect })
   })
-  res.json(user)
+  res.json({ ...user, identitySetupRequired: !user.firstName?.trim() || !user.globalAlias || !user.firstSurname })
 })
 
 // POST /auth/register — crear cuenta
@@ -58,35 +73,45 @@ router.patch("/profile", authMiddleware, validate(profileSchema), async (req: Re
 //    falla, lanza AppError(400) → nunca se ejecuta el handler. Sustituye al if manual de
 //    presencia por validación de FORMA. Al pasar, req.body ya viene limpio y tipado.
 router.post("/register", registerLimiter, validate(registerSchema), async (req: Request, res: Response) => {
-  // 📚 Aquí los cuatro campos YA están garantizados y normalizados por validate.
-  const { email, password, firstName, lastName }: { email: string; password: string; firstName: string; lastName: string } = req.body ?? {}
+  // 📚 La fecha se usa solo para decidir; el objeto data de Prisma enumera los campos persistibles.
+  const { email, password, firstName, globalAlias, firstSurname, secondSurname, birthDate }: { email: string; password: string; firstName: string; globalAlias: string; firstSurname: string; secondSurname?: string; birthDate: string } = req.body ?? {}
+  const lastName = [firstSurname, secondSurname].filter(Boolean).join(" ")
+  assertEligibleBirthDate(birthDate)
 
-  // 📚 email es @unique en el schema: comprobamos antes para dar un error claro.
-  const existe = await prisma.user.findUnique({ where: { email } })
-  if (existe) {
-    res.status(400).json({ error: "El email ya está registrado" })
-    return
+  // 📚 bcrypt calcula el mismo trabajo principal para cada alta válida, aunque el correo ya exista.
+  const hash = await bcrypt.hash(password, 10)
+  try {
+    await prisma.user.create({
+      data: { email, password: hash, firstName, lastName, globalAlias, firstSurname, secondSurname, ageDeclaredAt: new Date(), agePolicyVersion: AGE_POLICY_VERSION },
+      select: { id: true },
+    })
+  } catch (error) {
+    // 📚 UNIQUE resuelve la carrera en la base. Solo el conflicto del correo tiene una respuesta neutra.
+    if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== "P2002") throw error
+    const target = error.meta?.target
+    const adapter = error.meta?.driverAdapterError as { cause?: { constraint?: { fields?: unknown } } } | undefined
+    const fields = adapter?.cause?.constraint?.fields
+    const emailConflict = target === "User_email_key"
+      || [target, fields].some(value => Array.isArray(value) && value.length === 1 && (value[0] === "email" || value[0] === '"email"'))
+    if (!emailConflict) throw error
   }
 
-  // 📚 hash con "salt rounds" = 10: bcrypt genera un hash lento y salado. Guardamos el
-  //    hash, nunca la contraseña. Comparar más tarde se hace con bcrypt.compare.
-  const hash = await bcrypt.hash(password, 10)
-  const user = await prisma.user.create({ data: { email, password: hash, firstName, lastName } })
-
-  // 📚 201 Created. Devolvemos id y email, NUNCA el hash de la contraseña.
-  res.status(201).json({ id: user.id, email: user.email, firstName: user.firstName, lastName: user.lastName })
+  res.setHeader("Cache-Control", "no-store")
+  res.status(204).send()
 })
 
 // POST /auth/login — iniciar sesión
 // 📚 loginLimiter (5/15min, estricto) primero: es el objetivo típico de fuerza bruta.
 // 📚 validate(loginSchema): mismo patrón que register, con el esquema laxo de login.
 router.post("/login", loginLimiter, validate(loginSchema), async (req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store")
   const { email, password }: { email: string; password: string } = req.body ?? {}
 
   const user = await prisma.user.findUnique({
     where: { email },
     include: {
       memberships: {
+        where: { archivedAt: null },
         include: { team: { select: { slug: true, nombre: true } } },
         orderBy: { joinedAt: "asc" },
       },
@@ -117,22 +142,28 @@ router.post("/login", loginLimiter, validate(loginSchema), async (req: Request, 
   // 📚 El usuario puede tener 0, 1 o N membresías; devolvemos una colección para que el
   //    frontend pueda mostrar un selector sin convertir el dominio en un teamSlug singular.
   res.json({
-    teams: user.memberships.map(({ role, team }) => ({ slug: team.slug, nombre: team.nombre, role })),
+    teams: user.ageDeclaredAt && user.agePolicyVersion === AGE_POLICY_VERSION
+      ? user.memberships.map(({ role, team }) => ({ slug: team.slug, nombre: team.nombre, role }))
+      : [],
     // 📚 Este valor solo orienta la interfaz; nunca concede permisos. Los endpoints de
     //    SUPER_ADMIN volverán a comprobar el dato fiable en la BD mediante middleware.
-    isSuperAdmin: user.isSuperAdmin,
+    isSuperAdmin: user.ageDeclaredAt !== null && user.agePolicyVersion === AGE_POLICY_VERSION && user.isSuperAdmin,
+    ageCheckRequired: !user.ageDeclaredAt || user.agePolicyVersion !== AGE_POLICY_VERSION,
+    identitySetupRequired: !user.firstName?.trim() || !user.globalAlias || !user.firstSurname,
   })
 })
 
 // 📚 authMiddleware es la barrera de esta ruta: valida la cookie antes del handler e
 // 📚 inyecta req.userId. La BD aporta roles y membresías actuales, no datos congelados del JWT.
-router.get("/session", authMiddleware, async (req: Request, res: Response) => {
+router.get("/session", authOnlyMiddleware, async (req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store")
   const user = await prisma.user.findUnique({
     // 📚 Non-null assertion legítima: el handler solo se alcanza después de que
     // 📚 authMiddleware haya establecido userId o haya terminado con un 401.
     where: { id: req.userId! },
     include: {
       memberships: {
+        where: { archivedAt: null },
         include: { team: { select: { slug: true, nombre: true } } },
         orderBy: { joinedAt: "asc" },
       },
@@ -144,10 +175,22 @@ router.get("/session", authMiddleware, async (req: Request, res: Response) => {
     return
   }
 
+  const ageCheckRequired = !user.ageDeclaredAt || user.agePolicyVersion !== AGE_POLICY_VERSION
   res.json({
-    teams: user.memberships.map(({ role, team }) => ({ slug: team.slug, nombre: team.nombre, role })),
-    isSuperAdmin: user.isSuperAdmin,
+    teams: ageCheckRequired ? [] : user.memberships.map(({ role, team }) => ({ slug: team.slug, nombre: team.nombre, role })),
+    isSuperAdmin: ageCheckRequired ? false : user.isSuperAdmin,
+    ageCheckRequired,
+    identitySetupRequired: !user.firstName?.trim() || !user.globalAlias || !user.firstSurname,
   })
+})
+
+// 📚 Esta excepción permite resolver la política sin abrir el perfil ni perder los datos previos.
+router.post("/age-check", authOnlyMiddleware, validate(ageCheckSchema), async (req: Request, res: Response) => {
+  res.setHeader("Cache-Control", "no-store")
+  assertEligibleBirthDate(req.body.birthDate)
+  const updated = await prisma.user.updateMany({ where: { id: req.userId! }, data: { ageDeclaredAt: new Date(), agePolicyVersion: AGE_POLICY_VERSION } })
+  if (updated.count !== 1) throw new AppError(401, "Sesión no válida")
+  res.status(204).send()
 })
 
 // 📚 Logout es idempotente y no exige authMiddleware: incluso una cookie caducada,

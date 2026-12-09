@@ -37,3 +37,6 @@ apps/backend/src/generated/
 # Backups de PostgreSQL — dumps con datos reales, nunca al repo (solo se versiona la carpeta)
 backups/*
 !backups/.gitkeep
+
+# Arte editorial y capturas: copias privadas y almacenamiento multimedia, fuera de Git.
+docs/community/content/**/*.png

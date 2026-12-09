@@ -2,6 +2,7 @@ import { createHash } from "node:crypto"
 import { mkdir, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import sharp from "sharp"
+import { generateHighEntropyAlphaPng } from "./highEntropy"
 
 const WIDTH = 6000
 const HEIGHT = 4000
@@ -10,7 +11,7 @@ const MAX_BYTES = TARGET_BYTES
 const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
 
 export type BenchmarkCorpusEntry = {
-  name: "jpeg-textured" | "png-transparent"
+  name: "jpeg-textured" | "png-transparent" | "high-entropy-alpha"
   path: string
   format: "jpeg" | "png"
   width: number
@@ -179,7 +180,7 @@ async function validateImage(data: Buffer, format: "jpeg" | "png"): Promise<void
 
 // 📚 Este generador se ejecuta antes del ensayo medido y escribe fuentes fijas
 // 📚 en disco; SHA-256 permite comprobar que Windows/Linux recibieron el mismo corpus.
-export async function generateBenchmarkCorpus(directory: string): Promise<BenchmarkCorpusEntry[]> {
+export async function generateBenchmarkCorpus(directory: string, includeEntropy = false): Promise<BenchmarkCorpusEntry[]> {
   await mkdir(directory, { recursive: true })
   const specs = [
     { name: "jpeg-textured" as const, format: "jpeg" as const, source: await encodeJpeg(), description: "24 MP, gradientes, tablero y 180 círculos deterministas; JPEG con padding COM legal." },
@@ -203,5 +204,12 @@ export async function generateBenchmarkCorpus(directory: string): Promise<Benchm
       description: `${spec.description} sharp=${sharp.versions.sharp}; sharp-libvips=${sharp.versions.vips}.`,
     })
   }
+  if (!includeEntropy) return entries
+  const entropy = await generateHighEntropyAlphaPng()
+  const entropyPath = join(directory, "high-entropy-alpha.png")
+  await writeFile(entropyPath, entropy)
+  entries.push({ name: "high-entropy-alpha", path: entropyPath, format: "png", width: 1600, height: 1200,
+    bytes: entropy.length, sha256: createHash("sha256").update(entropy).digest("hex"), paddingBytes: 0,
+    description: "Receta high-entropy-alpha determinista compartida con el corpus de calidad; PNG sin padding." })
   return entries
 }

@@ -56,7 +56,7 @@ export async function receiveAchievementImage(
     })
     if (!achievement) throw new AppError(404, "No se encontró el logro")
     const membership = await db.teamMembership.findUnique({
-      where: { userId_teamId: { userId: target.ownerId, teamId: target.teamId } }, select: { role: true },
+      where: { userId_teamId: { userId: target.ownerId, teamId: target.teamId }, archivedAt: null }, select: { role: true },
     })
     if (membership?.role !== "TEAM_ADMIN") throw new AppError(403, "Solo el administrador del equipo puede sustituir esta imagen")
     if (sourceFailed) throw new AppError(400, "La fuente de imagen no está disponible")

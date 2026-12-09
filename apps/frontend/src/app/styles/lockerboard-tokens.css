@@ -99,6 +99,10 @@
   --lb-inset-highlight: inset 0 1px rgba(255, 255, 255, 0.035);
 }
 
+@media (min-width:1024px) {
+  :root { --lb-tenant-header-height:10.5rem; }
+}
+
 @theme inline {
   --color-background: var(--background);
   --color-foreground: var(--foreground);

@@ -7,10 +7,11 @@
     "doc": "docs"
   },
   "scripts": {
-    "dev": "nodemon --exec ts-node src/server.ts",
+    "dev": "nodemon --exec \"ts-node --transpile-only\" src/server.ts",
     "dev:media:windows": "node --env-file=../../.env.media.local --env-file=.env.ui-windows -r ts-node/register src/server.ts",
     "build": "tsc",
     "bench:media": "node dist/experiments/media-benchmark/run.js",
+    "media:review": "node scripts/media-review.cjs",
     "seed": "prisma db seed",
     "seed:dev": "sh -c 'set -a && . ./.env.seed.local && set +a && prisma db seed'",
     "seed:check": "tsc --project tsconfig.seed.json",

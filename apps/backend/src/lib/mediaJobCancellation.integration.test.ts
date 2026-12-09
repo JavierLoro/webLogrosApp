@@ -60,9 +60,9 @@ test("cancelación durable por API conserva reservas hasta cierre y arbitra el c
   assert.equal(await db.mediaJob.count({ where: { status: { in: ["RECEIVING", "QUEUED", "PROCESSING", "PUBLISHING"] } } }), 0)
   const run = randomUUID()
   const fixture = await db.$transaction(async (tx) => {
-    const admin = await tx.user.create({ data: { email: `cancel-${run}@example.invalid`, password: "no-login" } })
-    const second = await tx.user.create({ data: { email: `cancel-other-${run}@example.invalid`, password: "no-login" } })
-    const player = await tx.user.create({ data: { email: `cancel-player-${run}@example.invalid`, password: "no-login" } })
+    const admin = await tx.user.create({ data: { email: `cancel-${run}@example.invalid`, password: "no-login", ageDeclaredAt: new Date(), agePolicyVersion: "16-v1" } })
+    const second = await tx.user.create({ data: { email: `cancel-other-${run}@example.invalid`, password: "no-login", ageDeclaredAt: new Date(), agePolicyVersion: "16-v1" } })
+    const player = await tx.user.create({ data: { email: `cancel-player-${run}@example.invalid`, password: "no-login", ageDeclaredAt: new Date(), agePolicyVersion: "16-v1" } })
     const team = await tx.team.create({ data: { slug: `cancel-${run}`, nombre: "Cancel fixture" } })
     const other = await tx.team.create({ data: { slug: `cancel-other-${run}`, nombre: "Other cancel fixture" } })
     await tx.teamMembership.createMany({ data: [
